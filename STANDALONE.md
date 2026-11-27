@@ -296,6 +296,20 @@ pnpm standalone
 The trace-upload-worker filter installs dependencies referenced by the server's
 existing tests; it does not start another service.
 
+On Linux, after building, use the repository's launcher for a fixed local URL:
+
+```sh
+./start.sh
+```
+
+This starts the server in the background at `http://127.0.0.1:5280`, even when
+`PORT` or `RAFT_STANDALONE_PORT` is set in the calling shell. It uses this
+checkout's `.raft-standalone` directory for persistent data, `server.log` and
+`server.pid`. The script works from any working directory, waits for the health
+check, and reuses an existing server from this checkout. If another service owns
+port 5280, it fails without switching ports. Concurrent launch attempts are
+serialized with `flock`. It requires Node 24+, `curl`, `flock`, `setsid` and `ss`.
+
 Defaults:
 
 | Setting | Default |
