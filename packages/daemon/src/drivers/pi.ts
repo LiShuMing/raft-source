@@ -1,5 +1,5 @@
 import { ambientProcessEnv } from "../processEnvPatch";
-import { readPiHostEnv, resolvePiAgentDir, piHostDefaultModel } from "./piHostConfig";
+import { hydratePiHostStoredModels, readPiHostEnv, resolvePiAgentDir, piHostDefaultModel } from "./piHostConfig";
 import { RuntimeModelNotFoundError } from "../spawnFailureErrors";
 import { withProcessEnvPatch } from "../processEnvPatch";
 import type { ProviderRequestObserver } from "../providerRequestFetch";
@@ -840,10 +840,14 @@ export async function detectPiModels(
   const env = ambientProcessEnv();
   const hostEnv = readPiHostEnv(env);
   const agentDir = resolvePiAgentDir({ ...hostEnv, ...env }, getAgentDir());
-  const services = await withProcessEnvPatch(hostEnv, () => createAgentSessionServices({
-    cwd: process.cwd(),
-    agentDir,
-  }));
+  const services = await withProcessEnvPatch(hostEnv, async () => {
+    const created = await createAgentSessionServices({
+      cwd: process.cwd(),
+      agentDir,
+    });
+    await hydratePiHostStoredModels(created.modelRuntime, agentDir);
+    return created;
+  });
   const detectedModelRegistry = new ModelRegistry(services.modelRuntime);
   logPiServiceDiagnostics("detect_models", services);
   addPiServiceTraceEvent(traceContext.span, "daemon.pi.models.services_ready", services);
@@ -1591,6 +1595,9 @@ export async function createPiAgentSessionForContext(
           modelsPath: path.join(agentDir, "models.json"),
           allowModelNetwork: false,
         });
+        if (runtimeConfig.runtime === "pi") {
+          await hydratePiHostStoredModels(modelRuntime, agentDir);
+        }
         installProviderHttpClient(modelRuntime, sessionProviderHttpClient,
           runtimeConfig.runtime === "builtin" && (runtimeConfig.provider.kind === "gateway"
             || (runtimeConfig.provider.kind === "connection" && Boolean(managedProviderConnection?.endpointUrl))),
