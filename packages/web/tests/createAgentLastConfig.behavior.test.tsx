@@ -354,8 +354,8 @@ test("Create Agent hides deprecated runtimes even when the Computer reports them
   // Positive control: the open list renders the Computer's other runtimes, so
   // an absent option below means filtered out, not "list not rendered yet".
   assert.ok(await screen.findByRole("option", { name: "Claude Code" }));
+  assert.ok(screen.getByRole("option", { name: "Antigravity CLI" }));
   assert.ok(screen.queryByRole("option", { name: "Copilot CLI" }) === null);
-  assert.equal(screen.queryByRole("option", { name: "Antigravity CLI" }), null);
   assert.equal(screen.queryByRole("option", { name: /Gemini CLI/i }), null);
   assert.equal(screen.queryByRole("option", { name: /Kimi CLI/i }), null);
 });

@@ -4314,7 +4314,7 @@ test("POST /agents rejects unsupported runtimeConfig launch axes", async ({ app 
 
     const providerUnsupportedRuntimes = ["codex", "grok", "antigravity", "kimi", "copilot", "cursor", "gemini", "opencode"];
     const fastUnsupportedRuntimes = ["grok", "antigravity", "kimi", "copilot", "cursor", "gemini", "opencode"];
-    const reasoningUnsupportedRuntimes = ["antigravity", "kimi", "cursor", "gemini", "opencode"];
+    const reasoningUnsupportedRuntimes = ["kimi", "cursor", "gemini", "opencode"];
 
     const cases = [
       ...providerUnsupportedRuntimes.map((runtime) => ({
@@ -6102,7 +6102,7 @@ test("user-to-agent DMs keep conversation actions after the peer agent is delete
     assert.deepEqual(order.hiddenDmIds, [dm.id]);
 });
 
-test("Antigravity permits existing-agent edits but rejects new agents and runtime transitions", async ({ app }) => {
+test("Antigravity permits creating new agents, runtime transitions, and edits", async ({ app }) => {
   const owner = await seedUser("antigravity-existing@slock.test", "antigravity-existing");
   const server = await createServer("Antigravity Existing", "antigravity-existing", owner.id);
   const ownerToken = await tokenForHuman(owner.email);
@@ -6110,25 +6110,43 @@ test("Antigravity permits existing-agent edits but rejects new agents and runtim
   const other = await createAgent(server.id, "existing-codex", { runtime: "codex", model: "gpt-5" });
   const headers = { ...authHeaders(ownerToken, server.id), "Content-Type": "application/json" };
 
-  for (const fields of [
-    { runtime: "antigravity", model: "default" },
-    { runtimeConfig: { version: 1, runtime: "antigravity", model: { kind: "preset", id: "default" } } },
-  ]) {
-    for (const request of [
-      { method: "POST", url: `${app.baseUrl}/api/agents`, body: { name: "new-antigravity", ...fields } },
-      { method: "PATCH", url: `${app.baseUrl}/api/agents/${other.id}`, body: fields },
-    ]) {
-      const response = await fetch(request.url, { method: request.method, headers, body: JSON.stringify(request.body) });
-      assert.equal(response.status, 400);
-      assert.equal((await response.json() as { error: string }).error, "Runtime is deprecated and cannot be selected: antigravity");
-    }
-    const edit = await fetch(`${app.baseUrl}/api/agents/${existing.id}`, {
-      method: "PATCH", headers, body: JSON.stringify({ description: "still editable", ...fields }),
-    });
-    assert.equal(edit.status, 200);
-    assert.equal((await edit.json() as { runtime: string }).runtime, "antigravity");
-  }
-  assert.equal((await getAgent(other.id))?.runtime, "codex");
+  const created = await fetch(`${app.baseUrl}/api/agents`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      name: "new-antigravity",
+      runtimeConfig: {
+        version: 1,
+        runtime: "antigravity",
+        model: { kind: "custom", name: "gemini-4-neon" },
+        reasoningEffort: "high",
+      },
+    }),
+  });
+  assert.equal(created.status, 200);
+  assert.equal((await created.json() as { runtime: string }).runtime, "antigravity");
+
+  const switched = await fetch(`${app.baseUrl}/api/agents/${other.id}`, {
+    method: "PATCH",
+    headers,
+    body: JSON.stringify({
+      runtimeConfig: {
+        version: 1,
+        runtime: "antigravity",
+        model: { kind: "preset", id: "default" },
+      },
+    }),
+  });
+  assert.equal(switched.status, 200);
+  assert.equal((await getAgent(other.id))?.runtime, "antigravity");
+
+  const edit = await fetch(`${app.baseUrl}/api/agents/${existing.id}`, {
+    method: "PATCH",
+    headers,
+    body: JSON.stringify({ description: "still editable", runtime: "antigravity", model: "default" }),
+  });
+  assert.equal(edit.status, 200);
+  assert.equal((await edit.json() as { runtime: string }).runtime, "antigravity");
 });
 
 test("Copilot permits existing-agent model and env edits but rejects new agents and runtime transitions", async ({ app }) => {
@@ -6397,10 +6415,13 @@ test("batch 2 v2 create: OpenCode stores the legacy runtimeConfig; Kimi CLI, Gem
   assert.equal(blankRes.status, 400);
   assert.deepEqual((await blankRes.json() as { issues: unknown }).issues, [{ code: "model_required", pointer: "/formValues/model" }]);
 
+  const agyCreated = await create("antigravity", "v2-antigravity", { model: "default", reasoningEffort: "high" });
+  assert.equal(agyCreated.status, 200);
+  assert.equal((await agyCreated.json() as { runtime: string }).runtime, "antigravity");
+
   for (const [runtimeId, formValues] of [
     ["kimi", { model: "default" }],
     ["gemini", { model: "gemini-2.5-pro" }],
-    ["antigravity", {}],
   ] as const) {
     const refused = await create(runtimeId, `v2-${runtimeId}`, formValues);
     assert.equal(refused.status, 400, runtimeId);
@@ -6735,11 +6756,11 @@ test("batch 2 v2 edit: Gemini, Kimi CLI and Antigravity round-trip through GET r
     version: 1, runtime, model, mode: { kind: "default" }, reasoningEffort: null, envVars,
   }) as unknown as RuntimeConfig;
   const cases = [
-    { runtime: "gemini", stored: config("gemini", { kind: "preset", id: "gemini-2.5-pro" }, { OLD: "1" }), values: { model: "gemini-2.5-pro", envVars: { OLD: "1" } }, edit: { model: "gemini-2.5-flash" } },
-    { runtime: "kimi", stored: config("kimi", { kind: "preset", id: "default" }, null), values: { model: "default", envVars: {} }, edit: { model: "kimi-live-model" } },
-    { runtime: "antigravity", stored: config("antigravity", { kind: "custom", name: "agy-picked" }, { OLD: "1" }), values: { envVars: { OLD: "1" } }, edit: {} },
+    { runtime: "gemini", stored: config("gemini", { kind: "preset", id: "gemini-2.5-pro" }, { OLD: "1" }), values: { model: "gemini-2.5-pro", envVars: { OLD: "1" } }, edit: { model: "gemini-2.5-flash" }, expectedModel: { kind: "preset", id: "gemini-2.5-flash" } },
+    { runtime: "kimi", stored: config("kimi", { kind: "preset", id: "default" }, null), values: { model: "default", envVars: {} }, edit: { model: "kimi-live-model" }, expectedModel: { kind: "preset", id: "kimi-live-model" } },
+    { runtime: "antigravity", stored: config("antigravity", { kind: "custom", name: "agy-picked" }, { OLD: "1" }), values: { model: "agy-picked", reasoningEffort: "", envVars: { OLD: "1" } }, edit: { model: "gemini-4-neon", reasoningEffort: "high" }, expectedModel: { kind: "custom", name: "gemini-4-neon" } },
   ];
-  for (const { runtime, stored, values, edit } of cases) {
+  for (const { runtime, stored, values, edit, expectedModel } of cases) {
     const agent = await createAgent(server.id, `v2-edit-${runtime}`, { runtime, model: "x", runtimeConfig: stored });
     const formRes = await fetch(`${app.baseUrl}/api/agents/${agent.id}/runtime-form`, { headers });
     assert.equal(formRes.status, 200, runtime);
@@ -6762,7 +6783,7 @@ test("batch 2 v2 edit: Gemini, Kimi CLI and Antigravity round-trip through GET r
     assert.equal(editRes.status, 200, `${runtime}: ${await editRes.clone().text()}`);
     const after = hydrateRuntimeConfig((await getAgent(agent.id))!);
     assert.deepEqual(after.envVars, { NEW: "2" }, runtime);
-    assert.deepEqual(after.model, runtime === "antigravity" ? stored.model : { kind: "preset", id: (edit as { model: string }).model }, runtime);
+    assert.deepEqual(after.model, expectedModel, runtime);
     assert.equal(after.runtime, runtime);
   }
 });

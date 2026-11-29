@@ -2794,6 +2794,8 @@ export const GROK_MODEL_DETECTION_TIMEOUT_MS = 15_000;
 // exceed five seconds. With the daemon probe and the server request both at 5s
 // the server gave up first, so the live list never arrived.
 export const CURSOR_MODEL_DETECTION_TIMEOUT_MS = 15_000;
+// `agy models` queries the Antigravity backend for the account's live model catalog.
+export const ANTIGRAVITY_MODEL_DETECTION_TIMEOUT_MS = 15_000;
 // One server-side budget for every runtime (artin 2026-09-27: 统一放宽到 20s).
 // It must stay above the longest daemon probe (Grok/Cursor 15s) so the daemon
 // can report its own timeout instead of losing the race.
@@ -2960,7 +2962,7 @@ export const RUNTIME_MODELS: Record<string, RuntimeModelInfo[]> = {
     },
   ],
   antigravity: [
-    { id: "default", label: "AGY configured default", verified: "suggestion_only" },
+    { id: "default", label: "Configured Default / Auto", verified: "suggestion_only" },
   ],
   copilot: [
     { id: "gpt-5.4", label: "GPT-5.4" },
@@ -3877,7 +3879,7 @@ export function isReasoningEffortAllowedForModel(runtime: string, modelId: strin
 }
 
 /** Runtimes that support configurable reasoning effort. */
-export const REASONING_EFFORT_RUNTIMES = new Set(["builtin", "claude", "codex", "grok", "copilot", "pi", "kimi-sdk"]);
+export const REASONING_EFFORT_RUNTIMES = new Set(["builtin", "claude", "codex", "grok", "antigravity", "copilot", "pi", "kimi-sdk"]);
 
 /** Runtimes that support the shared fast-mode launch variant. */
 export const RUNTIME_FAST_MODE_RUNTIMES = new Set(["claude", "codex"]);

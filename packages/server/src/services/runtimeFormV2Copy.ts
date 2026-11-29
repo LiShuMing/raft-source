@@ -53,6 +53,8 @@ const ZH_CN: Readonly<Record<string, string>> = Object.freeze({
     "加载运行此 Agent 的电脑上已安装并启用的 Pi 扩展。应用更改会重启正在运行的 Agent。",
   "Models Claude Code accepts. You can also type a model ID.": "Claude Code 支持的模型。也可以直接填写模型 ID。",
   "Models GitHub Copilot CLI accepts. You can also type a model ID.": "GitHub Copilot CLI 支持的模型。也可以直接填写模型 ID。",
+  "Models available from this computer's Antigravity CLI. You can also type a model ID.":
+    "这台电脑上 Antigravity CLI 可用的模型。也可以直接填写模型 ID。",
   "Models available from this computer's Codex CLI. You can also type a model ID.":
     "这台电脑上 Codex CLI 可用的模型。也可以直接填写模型 ID。",
   "Models available from this computer's Cursor CLI. You can also type a model ID.":

@@ -139,7 +139,7 @@ test("a malformed requiredClientCapabilities fails closed as a capability no cli
 // Batch 2 fixtures (OpenCode, and the edit-only Kimi CLI, Gemini CLI and
 // Antigravity CLI): every served form and option source conforms to the
 // contract, parses without blocking fields, and needs no client capability.
-const BATCH_2_FORMS = ["opencode.form.json", "opencode.edit.json", "kimi.edit.json", "gemini.edit.json", "antigravity.edit.json"];
+const BATCH_2_FORMS = ["opencode.form.json", "opencode.edit.json", "kimi.edit.json", "gemini.edit.json"];
 const BATCH_2_OPTION_SOURCES = ["opencode.option-source.fallback.json", "kimi.option-source.fallback.json", "gemini.option-source.json"];
 const fixture = (name: string) => JSON.parse(readFileSync(`${ROOT}fixtures/${name}`, "utf8")) as Record<string, unknown>;
 
@@ -211,6 +211,8 @@ test("batch 3a fixtures conform to the contract and declare exactly the capabili
 const BATCH_3B_FORMS: Record<string, string[]> = {
   "claude.form.json": ["select.custom_value", "choice.labels", "option_source.status"],
   "claude.edit.json": ["select.custom_value", "choice.labels", "option_source.status"],
+  "antigravity.form.json": ["select.custom_value", "choice.labels", "option_source.status"],
+  "antigravity.edit.json": ["select.custom_value", "choice.labels", "option_source.status"],
   "cursor.form.json": ["select.custom_value", "option_source.status"],
   "cursor.edit.json": ["select.custom_value", "option_source.status"],
   // Copilot CLI is deprecated: edit-only, so it ships an edit fixture and no create form.
@@ -219,6 +221,7 @@ const BATCH_3B_FORMS: Record<string, string[]> = {
 const BATCH_3B_SOURCES: Record<string, { status?: string; reason?: string; retryable?: boolean; custom: boolean; efforts: boolean }> = {
   "claude.option-source.provider.json": { custom: false, efforts: false },
   "claude.option-source.fallback.json": { status: "fallback", reason: "machine_offline", retryable: true, custom: true, efforts: true },
+  "antigravity.option-source.fallback.json": { status: "fallback", reason: "missing_config", retryable: false, custom: true, efforts: true },
   "cursor.option-source.fallback.json": { status: "fallback", reason: "missing_config", retryable: false, custom: true, efforts: false },
   "copilot.option-source.live.json": { status: "live", custom: true, efforts: true },
 };

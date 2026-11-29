@@ -85,13 +85,6 @@ test("each batch-2 form: fields, order, advanced envVars, no requiredClientCapab
     assert.equal("requiredClientCapabilities" in form, false, runtime);
     assert.deepEqual(runtimeFormV2Entry(runtime)!.validateProjection(), [], runtime);
   }
-  const antigravity = parseRuntimeFormV2(wire(buildRuntimeFormV2("antigravity")));
-  assert.ok(antigravity);
-  assert.deepEqual(antigravity.fields.map((field) => [field.key, field.kind, field.required, field.advanced]), [
-    ["envVars", "string_map", false, true],
-  ]);
-  assert.deepEqual(antigravity.optionSources, {});
-  assert.deepEqual(antigravity.requiredClientCapabilities, []);
 });
 
 test("opencode, kimi, gemini: v2 values assemble exactly the legacy runtimeConfig", () => {
@@ -141,42 +134,11 @@ test("a blank model is a clear field error, not a crash", () => {
   }
 });
 
-test("antigravity: the form has no model field; the stored model is written back unchanged", () => {
-  const presetStored = legacyRuntimeConfig("antigravity", "default", { OLD: "1" });
-  const customStored = legacyRuntimeConfig("antigravity", "some-agy-model", null, true);
-  assert.deepEqual(customStored.model, { kind: "custom", name: "some-agy-model" });
-  for (const stored of [presetStored, customStored]) {
-    const values = runtimeFormValuesFromRuntimeConfig(stored);
-    assert.deepEqual(values, { envVars: stored.envVars ?? {} });
-    const next = submitted("antigravity", { envVars: { NEW: "2" } }, { editing: true, existing: stored });
-    // Legacy edit keeps draftModel/draftCustomModelMode at the stored values
-    // (the field is ignored for Antigravity), so it sends the stored model.
-    const legacy = legacyRuntimeConfig(
-      "antigravity",
-      runtimeConfigModelValue(stored),
-      { NEW: "2" },
-      stored.model.kind === "custom",
-    );
-    assertSameAsLegacy(next, legacy, JSON.stringify(stored.model));
-    assert.deepEqual((next as { model: unknown }).model, stored.model);
-    // A submitted "model" is ignored: the form has no such field.
-    assert.deepEqual((submitted("antigravity", { model: "other" }, { editing: true, existing: stored }) as { model: unknown }).model, stored.model);
-  }
-  // Without a stored Antigravity config (create, or a different stored runtime)
-  // the legacy default applies; create itself is refused later as deprecated.
-  const fresh = submitted("antigravity", {});
-  assertSameAsLegacy(fresh, legacyRuntimeConfig("antigravity", "", null), "no stored config");
-  const fromOther = submitted("antigravity", {}, { editing: true, existing: legacyRuntimeConfig("gemini", "gemini-2.5-pro", null) });
-  assert.deepEqual((fromOther as { model: unknown }).model, { kind: "preset", id: RUNTIME_MODELS.antigravity![0]!.id });
-});
-
-test("post-assembly issues point back at the field: model for the model runtimes, the whole form for antigravity", () => {
+test("post-assembly issues point back at the field for batch-2 model runtimes", () => {
   for (const runtime of MODEL_RUNTIMES) {
     assert.equal(formValuesPointerForRuntimeConfigPointer(runtime, "/runtimeConfig/model"), "/formValues/model");
     assert.equal(formValuesPointerForRuntimeConfigPointer(runtime, "/runtimeConfig/envVars"), "/formValues/envVars");
   }
-  assert.equal(formValuesPointerForRuntimeConfigPointer("antigravity", "/runtimeConfig/model"), "/formValues");
-  assert.equal(formValuesPointerForRuntimeConfigPointer("antigravity", "/runtimeConfig/envVars"), "/formValues/envVars");
 });
 
 function optionSourceContext(

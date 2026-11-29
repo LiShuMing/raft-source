@@ -48,7 +48,7 @@ import {
 } from "./runtimeFormV2Registry";
 import { RUNTIME_FORM_V2_REASON_RETRYABLE } from "./runtimeFormV2SourceStatus";
 
-const BATCH_3B = ["claude", "cursor", "copilot"] as const;
+const BATCH_3B = ["claude", "antigravity", "cursor", "copilot"] as const;
 
 const wire = (value: unknown) => JSON.parse(JSON.stringify(value)) as Record<string, unknown>;
 
@@ -64,6 +64,11 @@ test("claude, cursor and copilot forms: fields by kind, in order", () => {
       ["reasoningEffort", "derived_select", false, false],
       ["fastMode", "boolean", false, false],
       ["command", "text", false, true],
+      ["envVars", "string_map", false, true],
+    ],
+    antigravity: [
+      ["model", "select", true, false],
+      ["reasoningEffort", "derived_select", false, false],
       ["envVars", "string_map", false, true],
     ],
     cursor: [

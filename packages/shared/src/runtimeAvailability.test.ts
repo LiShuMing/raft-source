@@ -69,7 +69,7 @@ test("unsupported runtimes say '(coming soon)' regardless of binary/report", () 
 });
 
 test("deprecated runtimes stay known but are hidden from new/setup/display option helpers", () => {
-  assert.deepEqual(RUNTIMES.filter((runtime) => runtime.deprecated).map((runtime) => runtime.id), ["antigravity", "kimi", "copilot", "gemini"]);
+  assert.deepEqual(RUNTIMES.filter((runtime) => runtime.deprecated).map((runtime) => runtime.id), ["kimi", "copilot", "gemini"]);
   assert.deepEqual(getCreatableRuntimeOptions().filter((runtime) => runtime.deprecated).map((runtime) => runtime.id), []);
   assert.deepEqual(getSetupRuntimeOptions().filter((runtime) => runtime.deprecated).map((runtime) => runtime.id), []);
   assert.deepEqual(getMachineRuntimeDisplayOptions().filter((runtime) => runtime.deprecated).map((runtime) => runtime.id), []);
@@ -78,7 +78,15 @@ test("deprecated runtimes stay known but are hidden from new/setup/display optio
   assert.equal(getExistingAgentRuntimeOptions("gemini").some((runtime) => runtime.id === "gemini"), true);
 });
 
-for (const runtimeId of ["antigravity", "copilot"]) {
+test("antigravity is available for new agents, setup, and machine display", () => {
+  assert.equal(isRuntimeDeprecated("antigravity"), false);
+  assert.equal(getCreatableRuntimeOptions().some((runtime) => runtime.id === "antigravity"), true);
+  assert.equal(getSetupRuntimeOptions().some((runtime) => runtime.id === "antigravity"), true);
+  assert.equal(getMachineRuntimeDisplayOptions().some((runtime) => runtime.id === "antigravity"), true);
+  assert.equal(getExistingAgentRuntimeOptions("claude").some((runtime) => runtime.id === "antigravity"), true);
+});
+
+for (const runtimeId of ["copilot"]) {
   test(`${runtimeId} remains available only to agents already using it`, () => {
     assert.equal(isRuntimeDeprecated(runtimeId), true);
     assert.equal(getCreatableRuntimeOptions().some((runtime) => runtime.id === runtimeId), false);

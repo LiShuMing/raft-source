@@ -32,7 +32,7 @@ export const RUNTIMES: RuntimeInfo[] = [
   { id: "codex", displayName: "Codex CLI", abbreviation: "CX", binary: "codex", supported: true },
   { id: "grok", displayName: "Grok Build", abbreviation: "GK", binary: "grok", supported: true },
   { id: "builtin", displayName: "Built-in Pi", abbreviation: "BP", binary: "", supported: true },
-  { id: "antigravity", displayName: "Antigravity CLI", abbreviation: "AG", binary: "agy", supported: true, deprecated: true },
+  { id: "antigravity", displayName: "Antigravity CLI", abbreviation: "AG", binary: "agy", supported: true },
   // Kimi: prefer the in-process SDK (`kimi-sdk` → "Kimi Code") for new agents.
   // The legacy `kimi` (kimi-cli child-process) entry stays for backward compat
   // with existing `runtime=kimi` agents but is labelled deprecated.

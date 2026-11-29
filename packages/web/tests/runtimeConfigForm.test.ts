@@ -402,9 +402,9 @@ test("runtime config form exposes only supported per-runtime axes", () => {
 
   assert.deepEqual(runtimes.filter(supportsRuntimeApiUrl), ["claude"]);
   assert.deepEqual(runtimes.filter(supportsRuntimeFastMode), ["claude", "codex"]);
-  assert.deepEqual(runtimes.filter(supportsRuntimeCustomModelName), ["builtin", "claude", "codex", "copilot", "cursor", "pi"]);
-  assert.deepEqual(runtimes.filter(runtimeIgnoresModel), ["antigravity"]);
-  assert.deepEqual(runtimes.filter((runtime) => REASONING_EFFORT_RUNTIMES.has(runtime)), ["builtin", "claude", "codex", "grok", "copilot", "pi"]);
+  assert.deepEqual(runtimes.filter(supportsRuntimeCustomModelName), ["builtin", "claude", "codex", "antigravity", "copilot", "cursor", "pi"]);
+  assert.deepEqual(runtimes.filter(runtimeIgnoresModel), []);
+  assert.deepEqual(runtimes.filter((runtime) => REASONING_EFFORT_RUNTIMES.has(runtime)), ["builtin", "claude", "codex", "grok", "antigravity", "copilot", "pi"]);
 });
 
 test("buildRuntimeConfig maps fast mode only for supported runtimes", () => {

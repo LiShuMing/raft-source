@@ -130,7 +130,7 @@ test("existing Grok is grandfathered while new transitions remain absent", () =>
 });
 
 test("deprecated current runtimes use the same explicit grandfathered contract", () => {
-  for (const runtime of ["kimi", "antigravity", "copilot"]) {
+  for (const runtime of ["kimi", "copilot"]) {
     const options = projectExistingAgentRuntimeOptions([runtime], runtime, {
       grokRuntimeEnabled: false,
     });
@@ -165,12 +165,12 @@ test("the runtimeFormV2 marker is on exactly the runtimes with a v2 form, indepe
   const withMarker = (options: ReturnType<typeof projectNewAgentRuntimeOptions>) =>
     options.filter((option) => option.runtimeFormV2 !== undefined).map((option) => option.runtimeId).sort();
   const created = projectNewAgentRuntimeOptions(everyRuntime, { grokRuntimeEnabled: true });
-  // Deprecated runtimes with a v2 form (kimi, gemini, antigravity, copilot) are not offered for new agents.
-  assert.deepEqual(withMarker(created), ["builtin", "claude", "codex", "cursor", "grok", "kimi-sdk", "opencode", "pi"]);
+  // Deprecated runtimes with a v2 form (kimi, gemini, copilot) are not offered for new agents.
+  assert.deepEqual(withMarker(created), ["antigravity", "builtin", "claude", "codex", "cursor", "grok", "kimi-sdk", "opencode", "pi"]);
   // Grok's row, and with it the marker, exists only while the grok runtime flag is on.
   assert.deepEqual(
     withMarker(projectNewAgentRuntimeOptions(everyRuntime, { grokRuntimeEnabled: false })),
-    ["builtin", "claude", "codex", "cursor", "kimi-sdk", "opencode", "pi"],
+    ["antigravity", "builtin", "claude", "codex", "cursor", "kimi-sdk", "opencode", "pi"],
   );
   for (const option of created.filter((candidate) => candidate.runtimeFormV2)) {
     assert.deepEqual(option.runtimeFormV2, { protocolVersion: 2 });
@@ -179,18 +179,18 @@ test("the runtimeFormV2 marker is on exactly the runtimes with a v2 form, indepe
   assert.deepEqual(withMarker(projectSetupRuntimeOptions(everyRuntime, { grokRuntimeEnabled: true })), []);
   assert.deepEqual(
     withMarker(projectExistingAgentRuntimeOptions(everyRuntime, "kimi-sdk", { grokRuntimeEnabled: true })),
-    ["builtin", "claude", "codex", "cursor", "grok", "kimi-sdk", "opencode", "pi"],
+    ["antigravity", "builtin", "claude", "codex", "cursor", "grok", "kimi-sdk", "opencode", "pi"],
   );
   // ...and appear, with the marker, only as an edited agent's current runtime.
-  for (const deprecated of ["kimi", "gemini", "antigravity", "copilot"]) {
+  for (const deprecated of ["kimi", "gemini", "copilot"]) {
     const options = projectExistingAgentRuntimeOptions(everyRuntime, deprecated, { grokRuntimeEnabled: true });
-    assert.deepEqual(withMarker(options), ["builtin", "claude", "codex", "cursor", deprecated, "grok", "kimi-sdk", "opencode", "pi"].sort(), deprecated);
+    assert.deepEqual(withMarker(options), ["antigravity", "builtin", "claude", "codex", "cursor", deprecated, "grok", "kimi-sdk", "opencode", "pi"].sort(), deprecated);
     const current = options.find((option) => option.runtimeId === deprecated);
     assert.equal(current?.current, true, deprecated);
     assert.equal(current?.admissionReason, "deprecated", deprecated);
     assert.equal(current && "formDefinitionRef" in current, false, `${deprecated} has no v1 form`);
   }
-  for (const runtimeId of ["opencode", "codex", "grok", "claude", "cursor", "pi"]) {
+  for (const runtimeId of ["opencode", "antigravity", "codex", "grok", "claude", "cursor", "pi"]) {
     const option = created.find((candidate) => candidate.runtimeId === runtimeId);
     assert.equal(option && "formDefinitionRef" in option, false, `${runtimeId} has no v1 form`);
   }

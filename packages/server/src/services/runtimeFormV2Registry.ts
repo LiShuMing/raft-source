@@ -862,28 +862,6 @@ const opencodeEntry: RuntimeFormV2Entry = {
 };
 
 /**
- * Antigravity chooses its model itself; the legacy web form ignores the model
- * field (runtimeIgnoresModel) and saves the stored model back unchanged. The
- * v2 form therefore has no model field, and a submit keeps the stored model.
- */
-const antigravityEntry: RuntimeFormV2Entry = {
-  runtimeId: "antigravity",
-  buildForm: () => buildSimpleForm("antigravity", null),
-  validateProjection: () => simpleProjectionIssues(buildSimpleForm("antigravity", null), false),
-  resolveOptionSource: async () => ({ kind: "source", source: null }),
-  runtimeConfigFromValues(_values, envVars, options) {
-    const stored = options.existing?.runtime === "antigravity" ? options.existing.model : null;
-    const model = stored?.kind === "custom"
-      ? { kind: "custom", name: stored.name }
-      : stored?.kind === "preset"
-        ? { kind: "preset", id: stored.id }
-        : { kind: "preset", id: getDefaultModel("antigravity") };
-    return { ok: true, runtimeConfig: simpleRuntimeConfig("antigravity", model, envVars) };
-  },
-  valuesFromRuntimeConfig: (runtimeConfig) => ({ envVars: envVarsOf(runtimeConfig) }),
-};
-
-/**
  * Runtimes whose form has a live model list (batch 3a: Codex, Grok; batch 3b:
  * Claude, Cursor, Copilot). These forms use the capability
  * `option_source.status` (every model source says whether it is live), plus
@@ -1395,6 +1373,13 @@ const claudeEntry = reasoningModelFormEntry("claude", {
   customProvider: true,
   command: true,
   modelHint: "Models Claude Code accepts. You can also type a model ID.",
+});
+
+const antigravityEntry = reasoningModelFormEntry("antigravity", {
+  customModel: true,
+  fastMode: false,
+  reasoning: true,
+  modelHint: "Models available from this computer's Antigravity CLI. You can also type a model ID.",
 });
 
 const cursorEntry = reasoningModelFormEntry("cursor", {

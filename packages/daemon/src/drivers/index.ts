@@ -2,7 +2,7 @@ import type { RuntimeDriver } from "./types";
 import { ClaudeDriver } from "./claude";
 import { CodexDriver } from "./codex";
 import { GrokDriver } from "./grok";
-import { AntigravityDriver } from "./antigravity.deprecated";
+import { AntigravityDriver } from "./antigravity";
 import { CopilotDriver } from "./copilot";
 import { CursorDriver } from "./cursor";
 import { GeminiDriver } from "./gemini";
@@ -52,8 +52,6 @@ const driverFactories: Record<string, () => RuntimeDriver> = {
   claude: () => new ClaudeDriver(),
   codex: () => new CodexDriver(),
   grok: () => new GrokDriver(),
-  // Deprecated: retain for existing agents to run/resume. Shared availability
-  // and server admission prohibit creating agents or switching into this runtime.
   antigravity: () => new AntigravityDriver(),
   // Deprecated: retain for existing agents to run/resume. Shared availability
   // and server admission prohibit creating agents or switching into this runtime.

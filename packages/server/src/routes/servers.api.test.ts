@@ -4917,7 +4917,10 @@ test("batch 2 v2 forms: OpenCode option source is the live probe or the static f
     const opencodeRow = rows.find((row) => row.runtimeId === "opencode");
     assert.deepEqual(opencodeRow?.runtimeFormV2, { protocolVersion: 2 });
     assert.equal(opencodeRow && "formDefinitionRef" in opencodeRow, false);
-    assert.deepEqual(rows.filter((row) => ["kimi", "gemini", "antigravity"].includes(row.runtimeId)), []);
+    const antigravityRow = rows.find((row) => row.runtimeId === "antigravity");
+    assert.deepEqual(antigravityRow?.runtimeFormV2, { protocolVersion: 2 });
+    assert.equal(antigravityRow && "formDefinitionRef" in antigravityRow, false);
+    assert.deepEqual(rows.filter((row) => ["kimi", "gemini"].includes(row.runtimeId)), []);
 
     const formRes = await fetch(`${base}/runtime-forms/v2/opencode`, { headers });
     assert.equal(formRes.status, 200);
@@ -4962,7 +4965,8 @@ test("batch 2 v2 forms: OpenCode option source is the live probe or the static f
     assert.deepEqual(await geminiRes.json(), fixture("gemini.option-source.json"));
     assert.deepEqual(probed, []);
     const antigravityRes = await fetch(`${base}/runtime-forms/v2/antigravity/option-sources/model`, { headers });
-    assert.equal(antigravityRes.status, 404, "Antigravity's form has no option source");
+    assert.equal(antigravityRes.status, 200);
+    assert.deepEqual(await antigravityRes.json(), fixture("antigravity.option-source.fallback.json"));
 
     // v1 clients never see these forms.
     for (const runtimeId of ["opencode", "kimi", "gemini", "antigravity"]) {

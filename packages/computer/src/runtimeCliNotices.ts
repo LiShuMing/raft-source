@@ -15,6 +15,7 @@ interface Downgrade {
 
 const OVERRIDE_HINT: Record<string, string> = {
   codex: "CODEX_BIN",
+  antigravity: "ANTIGRAVITY_BIN",
 };
 
 export function runtimeCliNotice(runtime: string, notice: Downgrade): string {

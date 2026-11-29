@@ -162,7 +162,8 @@ export type ParsedEvent =
         | "codex_app_server_notification"
         | "claude_stream_event"
         | "claude_system_status"
-        | "grok_acp_notification";
+        | "grok_acp_notification"
+        | "antigravity_step_update";
       itemType?: string;
       payloadBytes?: number;
     }

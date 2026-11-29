@@ -214,12 +214,12 @@ export function runtimeApiUrlUnsupportedCopy(runtime: string): string | null {
 }
 
 export function supportsRuntimeCustomModelName(runtime: string): boolean {
-  return runtime === "builtin" || runtime === "claude" || runtime === "codex" || runtime === "cursor" || runtime === "copilot" || runtime === "pi";
+  return runtime === "builtin" || runtime === "claude" || runtime === "codex" || runtime === "antigravity" || runtime === "cursor" || runtime === "copilot" || runtime === "pi";
 }
 
-/** Antigravity owns model selection internally; its Web model field is ignored. */
-export function runtimeIgnoresModel(runtime: string): boolean {
-  return runtime === "antigravity";
+/** Retained for compatibility; every active runtime now accepts model selection. */
+export function runtimeIgnoresModel(_runtime: string): boolean {
+  return false;
 }
 
 export function supportsRuntimeFastMode(runtime: string): boolean {

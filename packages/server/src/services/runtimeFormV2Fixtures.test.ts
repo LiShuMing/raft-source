@@ -89,7 +89,6 @@ const batch2Fixtures = async (): Promise<Record<string, unknown>> => ({
   "kimi.option-source.fallback.json": await nonLiveOptionSource("kimi"),
   "gemini.edit.json": editFixture("gemini", { model: { kind: "preset", id: "gemini-2.5-pro" }, envVars: { EXAMPLE_FLAG: "1" } }),
   "gemini.option-source.json": await nonLiveOptionSource("gemini"),
-  "antigravity.edit.json": editFixture("antigravity", { model: { kind: "preset", id: "default" }, envVars: { EXAMPLE_FLAG: "1" } }),
 });
 
 // Batch 3a: Codex (create and edit) and Grok (create).
@@ -145,6 +144,13 @@ const batch3bFixtures = async (): Promise<Record<string, unknown>> => ({
   }),
   "claude.option-source.provider.json": await staticOptionSource("claude", "provider"),
   "claude.option-source.fallback.json": await nonLiveOptionSource("claude", { kind: "error", retryable: true, code: "computer_offline" }),
+  "antigravity.form.json": buildRuntimeFormV2("antigravity"),
+  "antigravity.edit.json": editFixture("antigravity", {
+    model: { kind: "custom", name: "gemini-4-neon" },
+    reasoningEffort: "high",
+    envVars: { EXAMPLE_FLAG: "1" },
+  }),
+  "antigravity.option-source.fallback.json": await nonLiveOptionSource("antigravity"),
   "cursor.form.json": buildRuntimeFormV2("cursor"),
   "cursor.edit.json": editFixture("cursor", {
     model: { kind: "custom", name: "my-org/cursor-custom" },

@@ -80,7 +80,7 @@ test("task #365: inventory — every runtime driver's spawn / native session sta
   // An inventory of entries, not the guarantee: the dynamic tests above and in
   // core.test.ts check the behaviour. A new driver without the call fails here.
   const dir = new URL("./", import.meta.url);
-  const childDrivers = ["antigravity.deprecated.ts", "claude.ts", "codex.ts", "copilot.ts", "cursor.ts", "gemini.ts", "grok.ts", "kimi.ts", "opencode.ts"];
+  const childDrivers = ["antigravity.ts", "claude.ts", "codex.ts", "copilot.ts", "cursor.ts", "gemini.ts", "grok.ts", "kimi.ts", "opencode.ts"];
   const nativeDrivers = ["kimi-sdk.ts", "pi.ts"];
   const withSpawn = readdirSync(dir).filter((name) =>
     name.endsWith(".ts") && !name.endsWith(".test.ts") && /\n  async spawn\(/.test(readFileSync(new URL(name, dir), "utf8")));

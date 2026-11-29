@@ -22,13 +22,13 @@ test("since batch 4 every runtime in the catalog has a v2 form", () => {
 
 test("deprecated runtimes keep a v2 form, labelled edit-only; the rest are create forms", () => {
   const deprecated = RUNTIMES.filter((runtime) => runtime.deprecated).map((runtime) => runtime.id);
-  assert.deepEqual(deprecated, ["antigravity", "kimi", "copilot", "gemini"]);
-  for (const runtimeId of ["antigravity", "kimi", "copilot", "gemini"]) {
+  assert.deepEqual(deprecated, ["kimi", "copilot", "gemini"]);
+  for (const runtimeId of ["kimi", "copilot", "gemini"]) {
     assert.equal(isRuntimeDeprecated(runtimeId), true, runtimeId);
     assert.equal(buildRuntimeFormV2(runtimeId).schemaVersion, `${runtimeId}.edit.v1`, runtimeId);
   }
-  for (const runtimeId of ["opencode", "codex", "grok", "claude", "cursor", "pi"]) {
-    assert.equal(buildRuntimeFormV2(runtimeId).schemaVersion, `${runtimeId}.create.v1`, runtimeId);
+  for (const runtimeId of ["opencode", "antigravity", "codex", "grok", "claude", "cursor", "pi"]) {
+    assert.equal(buildRuntimeFormV2(runtimeId).schemaVersion, `${runtimeId}.create.${runtimeId === "claude" ? "v2" : "v1"}`, runtimeId);
   }
 });
 
