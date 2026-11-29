@@ -1,7 +1,7 @@
 import type { TurnEndCompactionDriverOutcome, TurnEndContextFacts } from "../turnEndCompaction";
 import { ProviderApiKeyInvalidError, RuntimeModelNotFoundError } from "../spawnFailureErrors";
 import { ambientProcessEnv, withProcessEnvPatch } from "../processEnvPatch";
-import { readPiHostEnv, resolvePiAgentDir, piHostDefaultModel } from "./piHostConfig";
+import { hydratePiHostStoredModels, readPiHostEnv, resolvePiAgentDir, piHostDefaultModel } from "./piHostConfig";
 import type { ProviderRequestObserver } from "../providerRequestFetch";
 import { PiRequestLog } from "../agentContextView/piRequestLog";
 import { PiProviderCallTracker } from "./piProviderCallTracker";
@@ -1235,10 +1235,14 @@ export async function detectPiModels(
   const env = ambientProcessEnv();
   const hostEnv = readPiHostEnv(env);
   const agentDir = resolvePiAgentDir({ ...hostEnv, ...env }, getAgentDir());
-  const services = await withProcessEnvPatch(hostEnv, () => createAgentSessionServices({
-    cwd: process.cwd(),
-    agentDir,
-  }));
+  const services = await withProcessEnvPatch(hostEnv, async () => {
+    const created = await createAgentSessionServices({
+      cwd: process.cwd(),
+      agentDir,
+    });
+    await hydratePiHostStoredModels(created.modelRuntime, agentDir);
+    return created;
+  });
   const detectedModelRegistry = new ModelRegistry(services.modelRuntime);
   logPiServiceDiagnostics("detect_models", services);
   addPiServiceTraceEvent(traceContext.span, "daemon.pi.models.services_ready", services);
@@ -2283,6 +2287,9 @@ export async function openPiAgentSessionForContext(
             : { modelsPath: path.join(agentDir, "models.json") }),
           allowModelNetwork: false,
         });
+        if (runtimeConfig.runtime === "pi") {
+          await hydratePiHostStoredModels(modelRuntime, agentDir);
+        }
         installProviderHttpClient(modelRuntime, sessionProviderHttpClient,
           runtimeConfig.runtime === "builtin" && runtimeConfig.provider.kind === "gateway",
           providerCallTracker,
