@@ -36,6 +36,8 @@
 
 ## 2. 问题一：如何管理与 LLM API 的交互
 
+> **范围提示**：本节讲的是 **agent 主对话**这条路径（由运行时驱动接入）。它**不是仓库里唯一的 LLM API 路径**——服务端另有自己的直接调用（OpenAI-compatible 翻译 provider、`/chat/completions` 连接探测），详见 §0 开头的更正。
+
 ### 2.1 核心抽象：RuntimeDriver —— 一个运行时一个驱动
 
 `[事实]` 驱动注册表在 `packages/daemon/src/drivers/index.ts:50`：
