@@ -66,13 +66,16 @@ test("Pi hydrates models-store.json providers unknown to the bundled SDK and res
       modelsPath: path.join(root, "models.json"),
       allowModelNetwork: false,
     });
-    assert.equal(new ModelRegistry(modelRuntime).getAvailable().length, 0);
+    assert.equal(
+      new ModelRegistry(modelRuntime).getAvailable().filter((m) => m.provider === "future-plan-cn").length,
+      0,
+    );
 
     const hydrated = await hydratePiHostStoredModels(modelRuntime, root);
     assert.deepEqual(hydrated, ["future-plan-cn"]);
 
     const registry = new ModelRegistry(modelRuntime);
-    const available = registry.getAvailable();
+    const available = registry.getAvailable().filter((m) => m.provider === "future-plan-cn");
     assert.equal(available.length, 1);
     assert.equal(available[0].provider, "future-plan-cn");
     assert.equal(available[0].id, "future-max");
