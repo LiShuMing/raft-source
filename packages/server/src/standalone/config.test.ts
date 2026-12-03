@@ -71,6 +71,19 @@ test("the standalone launcher isolates state from inherited cloud configuration"
     for (const name of ["REDIS_URL", "RISINGWAVE_DATABASE_URL", "S3_ENDPOINT", "RESEND_API_KEY", "HANDS_FEEDBACK_APP_TOKEN", "TRANSLATION_PROVIDER", "OTLP_RELAY_TARGET_URL", "VAPID_PRIVATE_KEY"]) {
       assert.equal(env[name], undefined);
     }
+    const persistedLaunchAt = env.RAFT_INBOX_ITEMS_LAUNCH_AT;
+    assert.ok(persistedLaunchAt && Number.isFinite(Date.parse(persistedLaunchAt)));
+    assert.equal(await readFile(first.inboxItemsLaunchAtFile, "utf8"), persistedLaunchAt);
+
+    // Explicit opt-out disables RFC 081 inbox items launch timestamp.
+    const optOutEnv: NodeJS.ProcessEnv = { RAFT_STANDALONE_DIR: dir, RAFT_INBOX_ITEMS_LAUNCH_AT: "off" };
+    await configureStandalone(optOutEnv);
+    assert.equal(optOutEnv.RAFT_INBOX_ITEMS_LAUNCH_AT, undefined);
+
+    // Explicit override is preserved verbatim without altering the persisted file.
+    const overrideEnv: NodeJS.ProcessEnv = { RAFT_STANDALONE_DIR: dir, RAFT_INBOX_ITEMS_LAUNCH_AT: "2026-06-01T00:00:00.000Z" };
+    await configureStandalone(overrideEnv);
+    assert.equal(overrideEnv.RAFT_INBOX_ITEMS_LAUNCH_AT, "2026-06-01T00:00:00.000Z");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

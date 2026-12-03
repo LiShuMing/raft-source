@@ -1,5 +1,5 @@
 import "dotenv/config";
-import { validateStandaloneWebDist } from "./standalone/startup";
+import { checkStandaloneRuntimeCliFloors, validateStandaloneWebDist } from "./standalone/startup";
 import { configureStandalone } from "./standalone/config";
 import { getStandaloneHtmlPreviewMode } from "./standalone/htmlPreview";
 import { writeStandaloneServiceState } from "./standalone/maintenance";
@@ -24,4 +24,7 @@ await writeStandaloneServiceState(config.stateDir, {
 console.log(`[Raft standalone] State: ${config.stateDir}`);
 console.log(`[Raft standalone] HTML preview: ${htmlPreview}`);
 console.log(`[Raft standalone] Open ${config.origin}`);
+for (const warning of checkStandaloneRuntimeCliFloors()) {
+  console.warn(`[Raft standalone] WARNING: ${warning}`);
+}
 await import("./server");

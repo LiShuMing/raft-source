@@ -19,6 +19,7 @@ export function standalonePaths(env: NodeJS.ProcessEnv = process.env) {
     secretFile: path.join(stateDir, "jwt-secret"),
     providerCredentialKeyFile: path.join(stateDir, "provider-credential-key"),
     agentApiKeyHmacSecretFile: path.join(stateDir, "agent-api-key-hmac-secret"),
+    inboxItemsLaunchAtFile: path.join(stateDir, "inbox-items-launch-at"),
   };
 }
 
@@ -65,6 +66,29 @@ export async function readOrCreateAgentApiKeyHmacSecret(secretFile: string): Pro
   return readOrCreateSigningKey(secretFile);
 }
 
+/**
+ * Persist the UTC midnight launch timestamp for RFC 081 inbox items so the
+ * pre-launch / post-launch boundary stays stable across standalone restarts.
+ */
+export async function readOrCreateInboxItemsLaunchAt(launchFile: string, now: Date = new Date()): Promise<string> {
+  await mkdir(path.dirname(launchFile), { recursive: true, mode: 0o700 });
+  const initial = `${now.toISOString().slice(0, 10)}T00:00:00.000Z`;
+  const temporary = `${launchFile}.${randomBytes(12).toString("hex")}.tmp`;
+  await writeFile(temporary, initial, { flag: "wx", mode: 0o600 });
+  try {
+    await link(temporary, launchFile);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  } finally {
+    await unlink(temporary);
+  }
+  const value = (await readFile(launchFile, "utf8")).trim();
+  if (!Number.isFinite(Date.parse(value))) {
+    throw new Error(`Invalid inbox items launch timestamp in ${launchFile}`);
+  }
+  return value;
+}
+
 export async function configureStandalone(env: NodeJS.ProcessEnv = process.env) {
   const config = standalonePaths(env);
   // An isolated profile must never inherit a cloud database or storage target.
@@ -76,6 +100,12 @@ export async function configureStandalone(env: NodeJS.ProcessEnv = process.env) 
   env.JWT_SECRET = await readOrCreateSigningKey(config.secretFile);
   env.SLOCK_PROVIDER_CREDENTIAL_KEY = await readOrCreateProviderCredentialKey(config.providerCredentialKeyFile);
   env.AGENT_API_KEY_HMAC_SECRET = await readOrCreateAgentApiKeyHmacSecret(config.agentApiKeyHmacSecretFile);
+  const rawInboxLaunch = env.RAFT_INBOX_ITEMS_LAUNCH_AT?.trim();
+  if (rawInboxLaunch && /^(0|false|off)$/iu.test(rawInboxLaunch)) {
+    delete env.RAFT_INBOX_ITEMS_LAUNCH_AT;
+  } else if (!rawInboxLaunch) {
+    env.RAFT_INBOX_ITEMS_LAUNCH_AT = await readOrCreateInboxItemsLaunchAt(config.inboxItemsLaunchAtFile);
+  }
   delete env.SLOCK_PROVIDER_CREDENTIAL_KEY_PREVIOUS;
   env.UPLOADS_LOCAL = "true";
   env.UPLOADS_DIR = config.uploadsDir;
