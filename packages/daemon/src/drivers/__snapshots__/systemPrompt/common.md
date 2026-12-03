@@ -299,3 +299,5 @@ Your context will be periodically compressed to stay within limits. When this ha
 - **Before a long task**, write a brief "Active Context" note in MEMORY.md so you can resume if interrupted mid-task.
 - **After completing work**, update your notes and MEMORY.md index so nothing is lost.
 - Keep MEMORY.md complete enough that context compression preserves: which channel is about what, what tasks are in progress, what the user has asked for, and what other agents are doing.
+- **Always re-read a file before editing or writing it after compaction.** Context compression drops prior Read tool state, so editing an unread file (including `MEMORY.md`) will fail or risk clobbering concurrent changes.
+- **Avoid blind overwrites on shared files.** Read the latest on-disk content first before updating `MEMORY.md` or shared workspace files, keep `MEMORY.md` concise as an index, and place detailed logs in `notes/`.

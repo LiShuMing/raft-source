@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { eq } from "drizzle-orm";
 import { vi } from "vitest";
-import { messages, servers } from "../db/schema";
+import { featureFlags, messages, servers } from "../db/schema";
 import { dbTest } from "../test/integration/dbTest";
 import { installRisingWaveReadReferences, uninstallRisingWaveReadReferences } from "../test/risingWaveReadReference";
 import { getBillingSummary } from "../services/billingService";
@@ -15,10 +15,14 @@ import {
 } from "../services/planService";
 import { createServer, getServer, getServerBySlug, getUserServers } from "../services/serverService";
 import {
+  ensureStandaloneFeatureFlags,
   ensureStandaloneServerPlans,
   resolveEffectiveStandalonePlan,
+  STANDALONE_DEFAULT_FEATURE_FLAGS,
+  STANDALONE_DEFAULT_FLAGS_ENV,
   STANDALONE_SERVER_PLAN,
 } from "./plan";
+import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, evaluateFeatureFlag } from "../services/featureFlagService";
 
 const POST_TRIAL_NOW = new Date("2026-11-23T00:00:00Z");
 
@@ -127,4 +131,28 @@ dbTest("ensureStandaloneServerPlans upgrades existing free workspaces and unlock
     .set({ createdAt: new Date(Date.now() - 45 * 86_400_000) })
     .where(eq(messages.id, oldMessage.id));
   assert.equal((await getUnreadCounts(server.id, owner.id))[channel.id], 1);
+});
+
+dbTest("ensureStandaloneFeatureFlags seeds runtime flags idempotently without clobbering overrides", async ({ seed, db }) => {
+  const owner = await seed.human();
+  const server = await seed.server({ owner });
+
+  // Standard mode and explicit opt-out must not seed flags.
+  assert.deepEqual(await ensureStandaloneFeatureFlags(db, { RAFT_DEPLOYMENT_MODE: "standard" }), []);
+  assert.deepEqual(await ensureStandaloneFeatureFlags(db, { RAFT_DEPLOYMENT_MODE: "standalone", [STANDALONE_DEFAULT_FLAGS_ENV]: "0" }), []);
+
+  // First standalone boot seeds all default runtime optimization flags.
+  const seeded = await ensureStandaloneFeatureFlags(db, { RAFT_DEPLOYMENT_MODE: "standalone" });
+  assert.deepEqual(seeded.sort(), STANDALONE_DEFAULT_FEATURE_FLAGS.map((flag) => flag.key).sort());
+  const evaluated = await evaluateFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, serverId: server.id }, db);
+  assert.equal(evaluated.enabled, true);
+
+  // Operator disabling a flag must survive subsequent restarts.
+  await db
+    .update(featureFlags)
+    .set({ defaultEnabled: false })
+    .where(eq(featureFlags.key, AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY));
+  assert.deepEqual(await ensureStandaloneFeatureFlags(db, { RAFT_DEPLOYMENT_MODE: "standalone" }), []);
+  const afterRestart = await evaluateFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, serverId: server.id }, db);
+  assert.equal(afterRestart.enabled, false);
 });

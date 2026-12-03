@@ -4,7 +4,23 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { validateStandaloneWebDist } from "./startup";
+import { checkStandaloneRuntimeCliFloors, isVersionBelowFloor, validateStandaloneWebDist } from "./startup";
+
+test("runtime CLI floor check warns only when installed CLI is below floor", () => {
+  assert.equal(isVersionBelowFloor("2.1.187 (Claude Code)", "2.1.220"), true);
+  assert.equal(isVersionBelowFloor("2.1.220 (Claude Code)", "2.1.220"), false);
+  assert.equal(isVersionBelowFloor("2.1.333 (Claude Code)", "2.1.220"), false);
+
+  const below = checkStandaloneRuntimeCliFloors((bin) => (bin === "claude" ? "2.1.187 (Claude Code)" : null));
+  assert.equal(below.length, 1);
+  assert.match(below[0], /2\.1\.187.*2\.1\.220/);
+
+  const ok = checkStandaloneRuntimeCliFloors((bin) => (bin === "claude" ? "2.1.333 (Claude Code)" : null));
+  assert.deepEqual(ok, []);
+
+  const missing = checkStandaloneRuntimeCliFloors(() => null);
+  assert.deepEqual(missing, []);
+});
 
 test("web preflight accepts a built directory and rejects missing or directory indexes", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "raft-web-preflight-"));

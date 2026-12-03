@@ -2,7 +2,7 @@ import { LocalComputerManager } from "./standalone/localComputer";
 import { createLocalReplicaStateStore } from "./standalone/localReplicaStateStore";
 import { standalonePaths } from "./standalone/config";
 import { removeStandaloneServiceStateIfOwned, startStandalonePgliteMaintenance } from "./standalone/maintenance";
-import { ensureStandaloneServerPlans, STANDALONE_SERVER_PLAN } from "./standalone/plan";
+import { ensureStandaloneFeatureFlags, ensureStandaloneServerPlans, STANDALONE_SERVER_PLAN } from "./standalone/plan";
 import { isStandaloneMode } from "./config/deploymentMode";
 import { jointDepartureRegistry, configureJointDepartureEffects } from "./services/jointMembershipDeparture";
 import { jointMembershipDepartureEffects } from "./services/jointMembershipDepartureEffects";
@@ -255,6 +255,10 @@ async function bootstrap() {
     const upgraded = await ensureStandaloneServerPlans();
     if (upgraded > 0) {
       console.log(`[Raft standalone] Upgraded ${upgraded} workspace(s) to ${STANDALONE_SERVER_PLAN} plan`);
+    }
+    const seededFlags = await ensureStandaloneFeatureFlags();
+    if (seededFlags.length > 0) {
+      console.log(`[Raft standalone] Enabled default runtime feature flag(s): ${seededFlags.join(", ")}`);
     }
   }
 
