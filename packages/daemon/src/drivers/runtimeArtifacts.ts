@@ -84,6 +84,12 @@ export function allowedTranscriptRootsForRuntime(
     case "pi":
       roots.push(path.join(homeDir, ".pi"), path.join(homeDir, ".pi", "agent"));
       break;
+    case "antigravity": {
+      const appDataDir = ambientProcessEnv().ANTIGRAVITY_APP_DATA_DIR?.trim();
+      if (appDataDir) roots.push(appDataDir);
+      roots.push(path.join(homeDir, ".gemini", "antigravity-cli"));
+      break;
+    }
   }
   return roots;
 }
@@ -725,6 +731,19 @@ export function resolveRuntimeSessionRefDetailed(
     if (builtinSessionRoot) {
       searchedPaths.push(builtinSessionRoot);
       resolvedPath = newestPiSessionFile(builtinSessionRoot, sessionId);
+    }
+  } else if (runtime === "antigravity") {
+    lookupMethod = "antigravity_transcript_jsonl";
+    const appDataDir = ambientProcessEnv().ANTIGRAVITY_APP_DATA_DIR?.trim()
+      || path.join(homeDir, ".gemini", "antigravity-cli");
+    const brainSessionDir = path.join(appDataDir, "brain", sessionId, ".system_generated", "logs");
+    searchedPaths.push(brainSessionDir);
+    const compactTranscript = path.join(brainSessionDir, "transcript.jsonl");
+    const fullTranscript = path.join(brainSessionDir, "transcript_full.jsonl");
+    if (existsSync(compactTranscript)) {
+      resolvedPath = compactTranscript;
+    } else if (existsSync(fullTranscript)) {
+      resolvedPath = fullTranscript;
     }
   }
 

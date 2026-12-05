@@ -72,7 +72,22 @@ test("Antigravity's usage is read without the SSH variables, so agy reads the si
     },
   });
   const snapshot = await readOarAccountUsage({ ...BASE, provider: "antigravity", deps: { runtime, timeoutMs: 1234 } });
-  assert.deepEqual(given, [{ env: { SSH_CLIENT: null, SSH_CONNECTION: null, SSH_TTY: null }, timeoutMs: 1234, limitResetDetails: false }]);
+  assert.deepEqual(given, [{
+    env: {
+      SSH_CLIENT: null,
+      SSH_CONNECTION: null,
+      SSH_TTY: null,
+      ANTIGRAVITY_AGENT: null,
+      ANTIGRAVITY_CONVERSATION_ID: null,
+      ANTIGRAVITY_TRAJECTORY_ID: null,
+      ANTIGRAVITY_SOURCE_METADATA: null,
+      ANTIGRAVITY_CSRF_TOKEN: null,
+      ANTIGRAVITY_LS_ADDRESS: null,
+      ANTIGRAVITY_LS_VERSION: null,
+    },
+    timeoutMs: 1234,
+    limitResetDetails: false,
+  }]);
   assert.equal(snapshot.accounts[0]?.health, "reauth_required", "not signed in to agy");
 });
 

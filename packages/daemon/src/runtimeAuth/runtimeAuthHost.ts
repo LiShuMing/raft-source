@@ -161,7 +161,18 @@ export function runtimeAuthRunsOn(runtimeId: RuntimeAuthRuntime, platform: NodeJ
  * or the person would sign in (or out of) a store the agents never read.
  */
 export const RUNTIME_AUTH_OAR_ENV: Readonly<Partial<Record<RuntimeAuthRuntime, Readonly<Record<string, null>>>>> = {
-  antigravity: { SSH_CLIENT: null, SSH_CONNECTION: null, SSH_TTY: null },
+  antigravity: {
+    SSH_CLIENT: null,
+    SSH_CONNECTION: null,
+    SSH_TTY: null,
+    ANTIGRAVITY_AGENT: null,
+    ANTIGRAVITY_CONVERSATION_ID: null,
+    ANTIGRAVITY_TRAJECTORY_ID: null,
+    ANTIGRAVITY_SOURCE_METADATA: null,
+    ANTIGRAVITY_CSRF_TOKEN: null,
+    ANTIGRAVITY_LS_ADDRESS: null,
+    ANTIGRAVITY_LS_VERSION: null,
+  },
 };
 
 function oarEnvOption(runtimeId: RuntimeAuthRuntime): { env?: Record<string, null> } {

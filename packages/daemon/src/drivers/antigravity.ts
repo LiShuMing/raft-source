@@ -7,7 +7,7 @@ import { spawnRuntimeChild } from "./runtimeChild";
 import path from "node:path";
 import { hydrateRuntimeConfig, runtimeConfigToLaunchFields, type AgentConfig, type RuntimeModelSet, type RuntimeModelSourceOutcome, type AxSurfaceText } from "@botiverse/raft-shared";
 import { buildCliTransportSystemPrompt, prepareCliTransport } from "./cliTransport";
-import { lookupCommandOnPath, resolveCommandOnPath, readCommandVersion, type ProbeDeps } from "./probe";
+import { lookupCommandOnPath, lookupCommandOnPathAsync, readCommandVersion, type CommandLookup, type ProbeDeps } from "./probe";
 import { resolveWindowsDirectLaunch, type DirectLaunch } from "./windowsLaunch";
 import { detectAntigravityModelSource } from "./antigravityModels";
 import type { ParsedEvent, RuntimeDriver, RuntimeProbeResult, SpawnContext, SpawnResult } from "./types";
@@ -17,6 +17,10 @@ import {
 } from "../managedMcpRuntimeProxy";
 
 const DEFAULT_PRINT_TIMEOUT = "30m";
+
+/** Escape hatch: absolute path or PATH name for `agy`. Checked before PATH discovery. */
+export const ANTIGRAVITY_BIN_ENV = "ANTIGRAVITY_BIN";
+
 export const ANTIGRAVITY_ENV_OVERRIDES = {
   // `agy` switches to a separate file-based token store when it detects an SSH
   // session. Daemon agents commonly run under SSH-managed hosts, while the
@@ -24,13 +28,54 @@ export const ANTIGRAVITY_ENV_OVERRIDES = {
   SSH_CLIENT: undefined,
   SSH_CONNECTION: undefined,
   SSH_TTY: undefined,
+  // Strip nested Antigravity CLI session variables when the daemon itself was
+  // launched from inside an `agy` session (analogous to CLAUDECODE for Claude).
+  ANTIGRAVITY_AGENT: undefined,
+  ANTIGRAVITY_CONVERSATION_ID: undefined,
+  ANTIGRAVITY_TRAJECTORY_ID: undefined,
+  ANTIGRAVITY_SOURCE_METADATA: undefined,
+  ANTIGRAVITY_CSRF_TOKEN: undefined,
+  ANTIGRAVITY_LS_ADDRESS: undefined,
+  ANTIGRAVITY_LS_VERSION: undefined,
 } as const;
+
+function configuredAntigravityBin(deps: ProbeDeps = {}): string | null {
+  const env = deps.env ?? ambientProcessEnv();
+  const raw = env[ANTIGRAVITY_BIN_ENV]?.trim();
+  return raw ? raw : null;
+}
+
+function lookupAntigravityCommand(deps: ProbeDeps = {}): CommandLookup {
+  const explicit = configuredAntigravityBin(deps);
+  if (explicit) {
+    if (/[\\/]/.test(explicit)) return { command: explicit };
+    return lookupCommandOnPath(explicit, deps);
+  }
+  return lookupCommandOnPath("agy", deps);
+}
+
+async function lookupAntigravityCommandAsync(deps: ProbeDeps = {}): Promise<CommandLookup> {
+  const explicit = configuredAntigravityBin(deps);
+  if (explicit) {
+    if (/[\\/]/.test(explicit)) return { command: explicit };
+    return lookupCommandOnPathAsync(explicit, deps);
+  }
+  return lookupCommandOnPathAsync("agy", deps);
+}
+
+export function resolveAntigravityCommand(deps: ProbeDeps = {}): string | null {
+  return lookupAntigravityCommand(deps).command;
+}
+
+export async function resolveAntigravityCommandAsync(deps: ProbeDeps = {}): Promise<string | null> {
+  return (await lookupAntigravityCommandAsync(deps)).command;
+}
 
 export function resolveAntigravitySpawn(
   commandArgs: string[],
   deps: ProbeDeps = {},
 ): DirectLaunch {
-  const command = resolveCommandOnPath("agy", deps) ?? "agy";
+  const command = resolveAntigravityCommand(deps) ?? "agy";
   if ((deps.platform ?? process.platform) !== "win32") return { command, args: commandArgs, shell: false };
   return resolveWindowsDirectLaunch("antigravity", command, commandArgs, deps);
 }
@@ -281,7 +326,7 @@ export class AntigravityDriver implements RuntimeDriver {
   private sawResponseText = false;
 
   probe(): RuntimeProbeResult {
-    const { command, missReason } = lookupCommandOnPath("agy");
+    const { command, missReason } = lookupAntigravityCommand();
     if (!command) return { available: false, unavailableReason: missReason };
     return {
       available: true,

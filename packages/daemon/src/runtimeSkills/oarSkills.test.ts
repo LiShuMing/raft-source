@@ -196,7 +196,20 @@ test("Antigravity is read through OAR in its launch's environment: no SSH variab
   assert.deepEqual(calls[0]?.options, {
     cwd: WORKSPACE,
     timeoutMs: OAR_SKILLS_TIMEOUT_MS,
-    env: { FOO: "bar", NO_COLOR: "1", SSH_CLIENT: null, SSH_CONNECTION: null, SSH_TTY: null },
+    env: {
+      FOO: "bar",
+      NO_COLOR: "1",
+      SSH_CLIENT: null,
+      SSH_CONNECTION: null,
+      SSH_TTY: null,
+      ANTIGRAVITY_AGENT: null,
+      ANTIGRAVITY_CONVERSATION_ID: null,
+      ANTIGRAVITY_TRAJECTORY_ID: null,
+      ANTIGRAVITY_SOURCE_METADATA: null,
+      ANTIGRAVITY_CSRF_TOKEN: null,
+      ANTIGRAVITY_LS_ADDRESS: null,
+      ANTIGRAVITY_LS_VERSION: null,
+    },
   });
   assert.deepEqual(lists.builtin?.map((entry) => entry.name), ["review"]);
   assert.deepEqual(lists.global.map((entry) => entry.name), ["frontend-design"]);

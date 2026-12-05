@@ -66,7 +66,15 @@ export {
   startClaudeSideQuestion,
 } from "./claude";
 export { buildCodexAppServerArgs, buildCodexInstructionShapeAttrs, buildCodexInstructionShapeStaticAttrs, type CodexInstructionObservationPhase, type CodexThreadRequestMethod, codexBlankFinalAnswerDiagnostic, codexCandidateTraceAttrs, codexMcpToolName, codexNotificationDiagnostics, parseCodexTelemetryEvent, CODEX_MANAGED_MCP_TOKEN_ENV, codexThreadFields, parseCodexJsonRpcLine, prepareCodexLaunch, resolveCodexSpawn, type CodexLaunchPreparation, type CodexThreadFields } from "./codex";
-export { ANTIGRAVITY_ENV_OVERRIDES, excludeFromWorkspaceGit, prepareAntigravityEnvironment, resolveAntigravitySpawn } from "./antigravity";
+export {
+  ANTIGRAVITY_BIN_ENV,
+  ANTIGRAVITY_ENV_OVERRIDES,
+  excludeFromWorkspaceGit,
+  prepareAntigravityEnvironment,
+  resolveAntigravityCommand,
+  resolveAntigravityCommandAsync,
+  resolveAntigravitySpawn,
+} from "./antigravity";
 export { prepareGrokLaunch, type GrokLaunchPlan } from "./grok";
 export { buildPiSessionDir, buildPiSpawnEnv } from "./pi";
 export {

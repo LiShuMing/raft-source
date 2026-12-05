@@ -74,11 +74,15 @@ export async function resolveAntigravityOarCommand(
     fallbackResolve?: () => string;
   } = {},
 ): Promise<string> {
+  const effectiveEnv =
+    !env.OAR_ANTIGRAVITY_BIN?.trim() && env.ANTIGRAVITY_BIN?.trim()
+      ? { ...env, OAR_ANTIGRAVITY_BIN: env.ANTIGRAVITY_BIN.trim() }
+      : env;
   let installation: InstallationSnapshot | null = null;
   try {
     installation = deps.readInstallation
-      ? await deps.readInstallation(env)
-      : await (await loadOarRuntime("antigravity")).installation?.({ env: launchEnvOverlay(env) }) ?? null;
+      ? await deps.readInstallation(effectiveEnv)
+      : await (await loadOarRuntime("antigravity")).installation?.({ env: launchEnvOverlay(effectiveEnv) }) ?? null;
   } catch {
     installation = null;
   }
@@ -88,7 +92,7 @@ export async function resolveAntigravityOarCommand(
   if (installation?.kind === "unsupported") {
     throw new OarLaunchDeclined(`antigravity_installation_unsupported:${installation.code ?? "unsupported"}`);
   }
-  const fallback = (deps.fallbackResolve ?? (() => resolveAntigravitySpawn([]).command))();
+  const fallback = (deps.fallbackResolve ?? (() => resolveAntigravitySpawn([], { env: effectiveEnv }).command))();
   return resolveAntigravityAcpCommand(fallback);
 }
 

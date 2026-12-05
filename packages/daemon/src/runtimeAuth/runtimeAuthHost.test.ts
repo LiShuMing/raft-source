@@ -618,6 +618,19 @@ const GOOGLE_URL = "https://accounts.google.com/o/oauth2/auth?client_id=agy&redi
 /** What a person pastes when they copy the page their browser landed on: it carries the code as a query value. */
 const LANDING_URL = "http://localhost:8085/?state=s1&code=4%2F0Agoogle-auth-code-secret&scope=email";
 
+const AGY_ENV = {
+  SSH_CLIENT: null,
+  SSH_CONNECTION: null,
+  SSH_TTY: null,
+  ANTIGRAVITY_AGENT: null,
+  ANTIGRAVITY_CONVERSATION_ID: null,
+  ANTIGRAVITY_TRAJECTORY_ID: null,
+  ANTIGRAVITY_SOURCE_METADATA: null,
+  ANTIGRAVITY_CSRF_TOKEN: null,
+  ANTIGRAVITY_LS_ADDRESS: null,
+  ANTIGRAVITY_LS_VERSION: null,
+};
+
 test("Antigravity's status is agy's own (OAR authStatus), read without the SSH session agy would move its sign-in for", async () => {
   const seen: unknown[] = [];
   const { host, loads } = harness({
@@ -625,7 +638,7 @@ test("Antigravity's status is agy's own (OAR authStatus), read without the SSH s
   });
   const report = await host.collectStatus(RUNTIME_AUTH_RUNTIMES, ["antigravity"]);
   assert.deepEqual(report.runtimes.antigravity, { kind: "logged_out" });
-  assert.deepEqual(seen, [{ timeoutMs: RUNTIME_AUTH_STATUS_TIMEOUT_MS, env: { SSH_CLIENT: null, SSH_CONNECTION: null, SSH_TTY: null } }]);
+  assert.deepEqual(seen, [{ timeoutMs: RUNTIME_AUTH_STATUS_TIMEOUT_MS, env: AGY_ENV }]);
   assert.deepEqual(loads, ["antigravity"]);
   assert.deepEqual(Object.keys(RUNTIME_AUTH_OAR_ENV.antigravity ?? {}).sort(), Object.keys(ANTIGRAVITY_ENV_OVERRIDES).sort(), "the same variables its agents are started without");
 
@@ -657,7 +670,7 @@ test("Antigravity's login relays the Google link and the paste step; the pasted 
   host.submitCode(id, LANDING_URL);
   await settle();
   assert.equal(answered, LANDING_URL, "the landing address reached agy's prompt as pasted");
-  assert.deepEqual(options, { openBrowser: false, env: { SSH_CLIENT: null, SSH_CONNECTION: null, SSH_TTY: null } }, "no browser opens on the Computer; signed in where its agents read");
+  assert.deepEqual(options, { openBrowser: false, env: AGY_ENV }, "no browser opens on the Computer; signed in where its agents read");
   const result = sent.find((message) => message.type === "machine:runtime_auth:login:result") as { result: unknown } | undefined;
   assert.deepEqual(result?.result, { kind: "logged_in" });
   assert.ok(sent.some((message) => message.type === "machine:runtime_auth:status"), "a fresh status follows the login");
@@ -667,8 +680,6 @@ test("Antigravity's login relays the Google link and the paste step; the pasted 
   assert.deepEqual(events.find((event) => event.name === "daemon.runtime_auth.login.result")?.attrs, { runtime: "antigravity", outcome: "logged_in", reason: undefined, code_prompts: 1, duration_ms: 0 });
   assert.deepEqual(rescans, ["antigravity"], "the account decides which models agy offers: its day-long cached list is detected again");
 });
-
-const AGY_ENV = { SSH_CLIENT: null, SSH_CONNECTION: null, SSH_TTY: null };
 
 test("Antigravity's logout (OAR 0.98) runs agy's own, without the SSH session, and reports the status after", async () => {
   const seen: unknown[] = [];

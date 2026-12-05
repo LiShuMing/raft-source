@@ -49,7 +49,19 @@ test("agy's model picker becomes the live list; the current model carries its th
   });
   // The listing reads the sign-in a launch uses: SSH_* removed, as the launch does.
   const [options] = listModels.options;
-  assert.deepEqual(options?.env, { NO_COLOR: "1", SSH_CLIENT: null, SSH_CONNECTION: null, SSH_TTY: null });
+  assert.deepEqual(options?.env, {
+    NO_COLOR: "1",
+    SSH_CLIENT: null,
+    SSH_CONNECTION: null,
+    SSH_TTY: null,
+    ANTIGRAVITY_AGENT: null,
+    ANTIGRAVITY_CONVERSATION_ID: null,
+    ANTIGRAVITY_TRAJECTORY_ID: null,
+    ANTIGRAVITY_SOURCE_METADATA: null,
+    ANTIGRAVITY_CSRF_TOKEN: null,
+    ANTIGRAVITY_LS_ADDRESS: null,
+    ANTIGRAVITY_LS_VERSION: null,
+  });
   assert.equal(existsSync(options!.cwd!), false, "the private directory is removed afterwards");
 });
 

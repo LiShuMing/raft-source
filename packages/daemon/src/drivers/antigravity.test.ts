@@ -1,9 +1,21 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "vitest";
 import type { AgentConfig, RuntimeModelSet } from "@botiverse/raft-shared";
 import { buildRuntimeErrorDiagnosticEnvelope } from "../runtimeErrorDiagnostics";
 import { recoverableRuntimeProcessCloseReason } from "../runtimeErrorDeliveryPolicy";
-import { AntigravityDriver, antigravityLegacyEffort, antigravityModelArgs, buildAntigravityArgs } from "./antigravity";
+import {
+  ANTIGRAVITY_ENV_OVERRIDES,
+  AntigravityDriver,
+  antigravityLegacyEffort,
+  antigravityModelArgs,
+  buildAntigravityArgs,
+  resolveAntigravityCommand,
+  resolveAntigravitySpawn,
+} from "./antigravity";
+import { allowedTranscriptRootsForRuntime, resolveRuntimeSessionRefDetailed } from "./runtimeArtifacts";
 import type { ParsedEvent, RuntimeDriver, SpawnContext } from "./types";
 
 const ctx = (overrides: Partial<AgentConfig> = {}): SpawnContext => ({
@@ -250,4 +262,56 @@ test("a line outside the stream keeps the plain-text handling", () => {
   assert.deepEqual(driver.parseLine("{not json"), [{ kind: "text", text: "{not json" }]);
   // JSON without agy's `event` field is not a stream event.
   assert.deepEqual(driver.parseLine('{"note":"x"}'), [{ kind: "text", text: '{"note":"x"}' }]);
+});
+
+test("ANTIGRAVITY_BIN overrides PATH resolution and nested agy session env vars are stripped", () => {
+  assert.equal(
+    resolveAntigravityCommand({ env: { ANTIGRAVITY_BIN: "/custom/bin/agy" }, platform: "linux" }),
+    "/custom/bin/agy",
+  );
+  assert.deepEqual(
+    resolveAntigravitySpawn(["--version"], { env: { ANTIGRAVITY_BIN: "/custom/bin/agy" }, platform: "linux" }),
+    { command: "/custom/bin/agy", args: ["--version"], shell: false },
+  );
+  for (const key of [
+    "SSH_CLIENT",
+    "SSH_CONNECTION",
+    "SSH_TTY",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_TRAJECTORY_ID",
+    "ANTIGRAVITY_SOURCE_METADATA",
+    "ANTIGRAVITY_CSRF_TOKEN",
+    "ANTIGRAVITY_LS_ADDRESS",
+    "ANTIGRAVITY_LS_VERSION",
+  ] as const) {
+    assert.equal(key in ANTIGRAVITY_ENV_OVERRIDES, true);
+    assert.equal(ANTIGRAVITY_ENV_OVERRIDES[key], undefined);
+  }
+});
+
+test("antigravity transcript lookup resolves native brain transcript.jsonl and allowed root", () => {
+  const tempHome = mkdtempSync(path.join(os.tmpdir(), "raft-agy-transcript-"));
+  const prevAppData = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  try {
+    delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    const sessionId = "conv-test-123";
+    const logsDir = path.join(tempHome, ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs");
+    mkdirSync(logsDir, { recursive: true });
+    const transcriptPath = path.join(logsDir, "transcript.jsonl");
+    writeFileSync(transcriptPath, '{"role":"user","text":"hi"}\n', "utf8");
+
+    const roots = allowedTranscriptRootsForRuntime("antigravity", tempHome, "/work/agent-1");
+    assert.ok(roots.includes(path.join(tempHome, ".gemini", "antigravity-cli")));
+
+    const resolved = resolveRuntimeSessionRefDetailed("antigravity", sessionId, tempHome);
+    assert.equal(resolved.resolution, "native");
+    assert.equal(resolved.lookupMethod, "antigravity_transcript_jsonl");
+    assert.equal(resolved.ref.path, transcriptPath);
+    assert.equal(resolved.ref.reachable, true);
+  } finally {
+    if (prevAppData === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevAppData;
+    rmSync(tempHome, { recursive: true, force: true });
+  }
 });

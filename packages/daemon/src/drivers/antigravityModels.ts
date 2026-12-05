@@ -8,8 +8,7 @@ import type { RuntimeModelSourceOutcome } from "@botiverse/raft-shared";
 import { loadOarRuntime } from "../oarLoader";
 import { detectModelSourceViaOar } from "../runtimeModels/oarListModels";
 import { resolveAntigravityAcpCommand } from "./antigravityAcpCommand";
-import { ANTIGRAVITY_ENV_OVERRIDES, resolveAntigravitySpawn } from "./index";
-import { resolveCommandOnPathAsync } from "./probe";
+import { ANTIGRAVITY_ENV_OVERRIDES, resolveAntigravityCommandAsync, resolveAntigravitySpawn } from "./index";
 
 // OAR opens a temporary `agy` ACP session (no prompt), reads its model picker
 // and, from OAR 0.115, selects each model to read its own effort menu, then
@@ -113,7 +112,7 @@ export async function detectAntigravityModelSource(
     deadlineMs?: number;
   } = {},
 ): Promise<RuntimeModelSourceOutcome> {
-  const command = await (deps.resolveCommand ?? (async () => (await resolveCommandOnPathAsync("agy")) ? resolveAntigravitySpawn([]).command : null))();
+  const command = await (deps.resolveCommand ?? (async () => (await resolveAntigravityCommandAsync()) ? resolveAntigravitySpawn([]).command : null))();
   if (!command) return { kind: "error", retryable: true, code: "runtime_not_found" };
   let lister: ModelLister;
   try {
