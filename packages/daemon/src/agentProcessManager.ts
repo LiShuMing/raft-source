@@ -284,6 +284,7 @@ import {
   decideColdIdle,
   describeAppliedWakeRecycle,
   describeRecycledWakeLogLine,
+  isExplicitHumanResumePrompt,
   planWakeSessionRecycle,
   recycleThresholdTraceAttrs,
   readRuntimeSessionResumeFacts,
@@ -8191,7 +8192,7 @@ export class AgentProcessManager {
     const warmStop = this.warmRecycle.takeStopped(agentId);
     const wakeRecycle = await planWakeSessionRecycle({
       config: runtimeConfig,
-      hasResumePrompt: Boolean(resumePrompt),
+      hasResumePrompt: isExplicitHumanResumePrompt(resumePrompt),
       homeDir: this.runtimeSessionHomeDir,
       warmStop,
       priorRecycleFailed: this.wakeRecycleFailures.hasFailed(agentId, runtimeConfig.sessionId),

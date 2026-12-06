@@ -17,13 +17,12 @@ export const CLAUDE_DISALLOWED_TOOLS = [
   "CronCreate",
   "CronList",
   "CronDelete",
-  // claude.ai Artifact tools, offered once the session is labelled `raft`
+  // claude.ai Artifact tool, offered once the session is labelled `raft`
   // rather than `sdk-cli` (#triage:c73bf864): publishing there leaves the
   // work on the operator's claude.ai account, out of sight in Raft.
+  // Removed obsolete ArtifactComments/ArtifactData/ArtifactCheck names that
+  // Claude Code >= 2.1.333 rejects on stderr as unknown tools.
   "Artifact",
-  "ArtifactComments",
-  "ArtifactData",
-  "ArtifactCheck",
   // Also on for a `raft` label: files feedback, optionally with the session
   // transcript, to Anthropic (gated on their side; #proj-raft-computer:bbea62a0).
   "SendFeedback",

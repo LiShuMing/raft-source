@@ -15,12 +15,14 @@ import {
   coldIdleGate,
   describeAppliedWakeRecycle,
   describeRecycledWakeLogLine,
+  isExplicitHumanResumePrompt,
   recycleThresholds,
   resolveAgentWakeRecycleConfig,
   decideColdIdle,
   decideWakeRecycle,
   planWakeSessionRecycle,
   readClaudeSessionResumeFacts,
+  readCodexSessionResumeFacts,
   readRuntimeSessionResumeFacts,
   resolveWakeRecycleConfig,
   summarySuppliesResumeFacts,
@@ -683,10 +685,50 @@ test("§6.5: the warm notice is a few plain lines naming the two re-checks with 
   assert.equal(notice, [
     "[This session was restarted to keep it short. Work may have been in progress.",
     "What follows is a reconstruction of recent activity, not the transcript.",
-    "Before continuing, re-check two things: your unread inbox (`raft inbox check`) and the tasks assigned to you (`raft task list --mine`).]",
+    "Before continuing, re-check two things: your unread inbox (`raft inbox check`) and the tasks assigned to you (`raft task list --mine`).",
+    "Read any existing file before calling Edit in this restarted session.]",
   ].join("\n"));
   assert.equal([...notice.matchAll(/`raft [^`]+`/g)].length, 2, "two commands, no further instructions");
   assert.doesNotMatch(notice, /MEMORY|re-establish|first,|then /i);
+});
+
+test("isExplicitHumanResumePrompt excludes automated Raft Inbox reminder notices", () => {
+  assert.equal(isExplicitHumanResumePrompt(undefined), false);
+  assert.equal(isExplicitHumanResumePrompt("   "), false);
+  assert.equal(
+    isExplicitHumanResumePrompt("[Raft Inbox notice:\nApp items pending: 1\nRun `raft inbox check` to inspect them.]"),
+    false,
+  );
+  assert.equal(isExplicitHumanResumePrompt("continue where you were"), true);
+});
+
+test("readCodexSessionResumeFacts parses Codex rollout token_count and enables cold recycle", async () => {
+  const home = mkdtempSync(path.join(os.tmpdir(), "codex-facts-"));
+  const sid = "01a236d8-e111-7c81-b624-fd231122e057";
+  const dir = path.join(home, ".codex", "sessions", "2026", "12", "02");
+  mkdirSync(dir, { recursive: true });
+  const coldAt = Date.now() - 2 * HOUR_MS;
+  const rollout = path.join(dir, `rollout-2026-12-02T21-01-52-${sid}.jsonl`);
+  writeFileSync(rollout, [
+    JSON.stringify({
+      timestamp: new Date(coldAt).toISOString(),
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        info: {
+          last_token_usage: { input_tokens: 210_000, cached_input_tokens: 180_000 },
+        },
+      },
+    }),
+  ].join("\n") + "\n");
+
+  const parsed = await readCodexSessionResumeFacts(sid, home);
+  assert.equal(parsed.transcriptPath, rollout);
+  assert.equal(parsed.lastActivityAtMs, coldAt);
+  assert.equal(parsed.lastContextTokens, 210_000);
+
+  const dispatched = await readRuntimeSessionResumeFacts("codex", sid, home);
+  assert.equal(dispatched.lastContextTokens, 210_000);
 });
 
 test("§6.5: the applied-recycle trace says warm or cold, the gap since the stop and the start's trigger; the cold attrs are unchanged", () => {

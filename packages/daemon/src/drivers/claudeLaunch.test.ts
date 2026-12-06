@@ -48,14 +48,17 @@ test("machine settings leaves model, effort, fast mode and native setting source
 test("claude launch config disallows provider-native cron and claude.ai Artifact tools", () => {
   assert.equal(
     CLAUDE_DISALLOWED_TOOLS,
-    "EnterPlanMode,ExitPlanMode,ScheduleWakeup,CronCreate,CronList,CronDelete,Artifact,ArtifactComments,ArtifactData,ArtifactCheck,SendFeedback",
+    "EnterPlanMode,ExitPlanMode,ScheduleWakeup,CronCreate,CronList,CronDelete,Artifact,SendFeedback",
   );
   const args = buildClaudeArgs(config as any, {
     standingPromptFilePath: "/tmp/slock-agent/.slock/claude-system-prompt.md",
   });
   const disallowed = args[args.indexOf("--disallowed-tools") + 1].split(",");
-  for (const tool of ["Artifact", "ArtifactComments", "ArtifactData", "ArtifactCheck", "SendFeedback"]) {
+  for (const tool of ["Artifact", "SendFeedback"]) {
     assert.ok(disallowed.includes(tool), `${tool} should be disallowed at launch`);
+  }
+  for (const obsolete of ["ArtifactComments", "ArtifactData", "ArtifactCheck"]) {
+    assert.equal(disallowed.includes(obsolete), false, `${obsolete} is obsolete on Claude Code >=2.1.333`);
   }
 });
 

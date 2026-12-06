@@ -495,15 +495,94 @@ export function runtimeProfileControlBlocksRecycle(
   return Boolean(control && control.kind !== "daemon_release_notice");
 }
 
-/** Facts dispatch per runtime (RFC 070 §6.2): claude reads its transcript
- * tail; every other enabled runtime reports unknown facts until the daemon
- * journal supplies them, which resolves to a conservative resume upstream. */
+/**
+ * Returns true only for an explicit caller/human resume prompt.
+ * Automated scheduled app-inbox wake notices (`[Raft Inbox notice: ...]`) use
+ * the same `resumePrompt` slot to wake idle agents, so they must not veto a
+ * pending warm or cold session recycle (the notice is still delivered in the
+ * recycled session's first input).
+ */
+export function isExplicitHumanResumePrompt(resumePrompt: string | undefined | null): boolean {
+  if (!resumePrompt) return false;
+  const trimmed = resumePrompt.trim();
+  if (!trimmed) return false;
+  return !trimmed.startsWith("[Raft Inbox notice:");
+}
+
+/**
+ * Read the last activity timestamp and context token size from the tail of a
+ * Codex rollout `.jsonl` transcript (`event_msg` `token_count` records).
+ */
+export async function readCodexSessionResumeFacts(
+  sessionId: string,
+  homeDir: string = os.homedir(),
+): Promise<SessionResumeFacts> {
+  const ref = resolveRuntimeSessionRef("codex", sessionId, homeDir);
+  if (!ref.reachable || !ref.path || !ref.path.endsWith(".jsonl")) {
+    return { transcriptPath: null, lastActivityAtMs: null, lastContextTokens: null };
+  }
+  try {
+    const info = await stat(ref.path);
+    const readStart = Math.max(0, info.size - TRANSCRIPT_TAIL_BYTES);
+    const toRead = info.size - readStart;
+    const buffer = Buffer.alloc(toRead);
+    const fd = await open(ref.path, "r");
+    try {
+      let bytesRead = 0;
+      while (bytesRead < toRead) {
+        const result = await fd.read(buffer, bytesRead, toRead - bytesRead, readStart + bytesRead);
+        if (result.bytesRead === 0) break;
+        bytesRead += result.bytesRead;
+      }
+    } finally {
+      await fd.close();
+    }
+    const lines = buffer.toString("utf8").split("\n");
+    if (readStart > 0) lines.shift();
+
+    let lastActivityAtMs: number | null = null;
+    let lastContextTokens: number | null = null;
+    for (const line of lines) {
+      if (!line) continue;
+      let record: Record<string, unknown>;
+      try {
+        record = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (!record || typeof record !== "object" || Array.isArray(record)) continue;
+      if (typeof record.timestamp === "string") {
+        const parsed = Date.parse(record.timestamp);
+        if (Number.isFinite(parsed)) lastActivityAtMs = Math.max(lastActivityAtMs ?? 0, parsed);
+      }
+      if (record.type === "event_msg") {
+        const payload = record.payload as Record<string, unknown> | undefined;
+        if (payload && payload.type === "token_count") {
+          const tokenInfo = payload.info as Record<string, unknown> | undefined;
+          const lastUsage = tokenInfo?.last_token_usage as Record<string, unknown> | undefined;
+          const inp = lastUsage?.input_tokens;
+          if (typeof inp === "number" && Number.isFinite(inp) && inp > 0) {
+            lastContextTokens = inp;
+          }
+        }
+      }
+    }
+    return { transcriptPath: ref.path, lastActivityAtMs, lastContextTokens, cacheTier: null };
+  } catch {
+    return { transcriptPath: null, lastActivityAtMs: null, lastContextTokens: null };
+  }
+}
+
+/** Facts dispatch per runtime (RFC 070 §6.2): claude and codex read their
+ * transcript tails; other enabled runtimes report unknown facts until the
+ * daemon journal supplies them. */
 export async function readRuntimeSessionResumeFacts(
   runtime: string,
   sessionId: string,
   homeDir?: string,
 ): Promise<SessionResumeFacts> {
-  if (runtimeSessionTranscriptReadable(runtime)) return readClaudeSessionResumeFacts(sessionId, homeDir);
+  if (runtime === "claude") return readClaudeSessionResumeFacts(sessionId, homeDir);
+  if (runtime === "codex") return readCodexSessionResumeFacts(sessionId, homeDir);
   return { transcriptPath: null, lastActivityAtMs: null, lastContextTokens: null };
 }
 
@@ -594,7 +673,8 @@ export const buildWarmRecycleNotice = axSurface(
   (): string => [
     "[This session was restarted to keep it short. Work may have been in progress.",
     "What follows is a reconstruction of recent activity, not the transcript.",
-    "Before continuing, re-check two things: your unread inbox (`raft inbox check`) and the tasks assigned to you (`raft task list --mine`).]",
+    "Before continuing, re-check two things: your unread inbox (`raft inbox check`) and the tasks assigned to you (`raft task list --mine`).",
+    "Read any existing file before calling Edit in this restarted session.]",
   ].join("\n"),
   { examples: [{ title: "any warm recycle", args: [] }] },
 );

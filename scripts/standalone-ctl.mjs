@@ -272,6 +272,12 @@ async function cmdRestart() {
         RAFT_STANDALONE_PORT: String(port),
         RAFT_STANDALONE_WEB_DIST: webDist,
         RAFT_STANDALONE_HTML_PREVIEW: htmlPreview,
+        // Tuned recycle/compaction defaults for multi-agent long-running sessions (overridable via operator env).
+        RAFT_WAKE_RECYCLE_WARM_MIN_CONTEXT_TOKENS: process.env.RAFT_WAKE_RECYCLE_WARM_MIN_CONTEXT_TOKENS ?? "150000",
+        RAFT_WAKE_RECYCLE_WARM_CEILING_TOKENS: process.env.RAFT_WAKE_RECYCLE_WARM_CEILING_TOKENS ?? "300000",
+        RAFT_TURN_END_COMPACTION_MIN_CONTEXT_TOKENS: process.env.RAFT_TURN_END_COMPACTION_MIN_CONTEXT_TOKENS ?? "160000",
+        RAFT_WAKE_RECYCLE_MIN_CONTEXT_TOKENS: process.env.RAFT_WAKE_RECYCLE_MIN_CONTEXT_TOKENS ?? "96000",
+        RAFT_WAKE_RECYCLE_MIN_COLD_GAP_MS: process.env.RAFT_WAKE_RECYCLE_MIN_COLD_GAP_MS ?? "1800000",
         PATH: `${path.dirname(nodeBin)}:${process.env.PATH ?? ""}`,
       },
     });
