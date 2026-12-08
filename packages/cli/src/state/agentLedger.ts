@@ -653,6 +653,58 @@ export function readAllStreamEntries(agentId: string, env: NodeJS.ProcessEnv = p
   }
 }
 
+function syncThreadGuardContextFloorInTx(db: DatabaseSync, nextReadOrder: number, contextId: string | null): number {
+  if (!contextId) return 0;
+  const storedCtx = (db.prepare("SELECT value FROM meta WHERE key = 'threadGuard.contextId'").get() as { value: string } | undefined)?.value ?? null;
+  const storedMin = Number((db.prepare("SELECT value FROM meta WHERE key = 'threadGuard.minReadOrder'").get() as { value: string } | undefined)?.value ?? "0");
+  if (storedCtx === contextId) return Number.isFinite(storedMin) && storedMin > 0 ? storedMin : 0;
+  const maxRow = db.prepare("SELECT MAX(COALESCE(read_order, seq, 0)) AS m FROM streams").get() as { m: number | bigint | null } | undefined;
+  const floor = Math.max(0, nextReadOrder - 1, Number(maxRow?.m ?? 0));
+  db.prepare("INSERT INTO meta (key, value) VALUES ('threadGuard.contextId', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(contextId);
+  db.prepare("INSERT INTO meta (key, value) VALUES ('threadGuard.minReadOrder', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(String(floor));
+  if (floor >= nextReadOrder) {
+    db.prepare("UPDATE meta SET value = ? WHERE key = 'nextReadOrder'").run(String(floor + 1));
+  }
+  return floor;
+}
+
+/**
+ * Return the minimum `readOrder` a thread read must exceed to be considered part
+ * of the current model context (`context-generation`), independent of the
+ * `passive_ax` gate on `seenUpToSeq`. When the daemon publishes a new context id
+ * (fresh/recycled session or compaction), all prior stream reads become stale for
+ * the thread-target mismatch guard while resumed sessions keep the same context id.
+ */
+export function resolveThreadGuardMinReadOrder(
+  agentId: string,
+  threadGuardContextId: string | null,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  if (!threadGuardContextId) return 0;
+  try {
+    return withDb(agentId, env, (db) => {
+      const storedCtx = (db.prepare("SELECT value FROM meta WHERE key = 'threadGuard.contextId'").get() as { value: string } | undefined)?.value ?? null;
+      if (storedCtx === threadGuardContextId) {
+        const storedMin = Number((db.prepare("SELECT value FROM meta WHERE key = 'threadGuard.minReadOrder'").get() as { value: string } | undefined)?.value ?? "0");
+        return Number.isFinite(storedMin) && storedMin > 0 ? storedMin : 0;
+      }
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const orderRow = db.prepare("SELECT value FROM meta WHERE key = 'nextReadOrder'").get() as { value: string } | undefined;
+        const nextReadOrder = positiveFiniteNumber(Number(orderRow?.value)) ?? 1;
+        const floor = syncThreadGuardContextFloorInTx(db, nextReadOrder, threadGuardContextId);
+        db.exec("COMMIT");
+        return floor;
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    });
+  } catch {
+    return 0;
+  }
+}
+
 /**
  * Book stream consumption: monotonic max on `seq` within one model context,
  * fresh `read_order` from the shared counter, one transaction per call. WAL +
@@ -668,6 +720,7 @@ export function bookStreamEntries(
   entries: Record<string, number | undefined>,
   env: NodeJS.ProcessEnv = process.env,
   contextId: string | null = null,
+  threadGuardContextId: string | null = contextId,
 ): void {
   const updates = Object.entries(entries).filter(([target]) => target.length > 0);
   if (updates.length === 0) return;
@@ -676,6 +729,12 @@ export function bookStreamEntries(
     try {
       const orderRow = db.prepare("SELECT value FROM meta WHERE key = 'nextReadOrder'").get() as { value: string } | undefined;
       let nextReadOrder = positiveFiniteNumber(Number(orderRow?.value)) ?? 1;
+      // Record context boundary BEFORE booking this context's new read_order so
+      // reads in the new context stay > floor while older-session reads stay <= floor.
+      const threadGuardFloor = syncThreadGuardContextFloorInTx(db, nextReadOrder, threadGuardContextId);
+      if (threadGuardFloor >= nextReadOrder) {
+        nextReadOrder = threadGuardFloor + 1;
+      }
       const upsert = db.prepare(`
         INSERT INTO streams (target, seq, read_order, context_id) VALUES (?, ?, ?, ?)
         ON CONFLICT(target) DO UPDATE SET

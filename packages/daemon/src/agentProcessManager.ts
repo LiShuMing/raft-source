@@ -145,7 +145,7 @@ import {
   type RuntimeStopOptions,
 } from "./drivers/index";
 import { logger } from "./logger";
-import { bindContextGenerationToSession, configPassiveAx, planSpawnContextGeneration, readContextGeneration, rememberSessionContext, writeContextGeneration } from "./contextGeneration";
+import { bindContextGenerationToSession, configPassiveAx, planSpawnContextGeneration, readContextGeneration, readSessionLifecycleStats, rememberSessionContext, writeContextGeneration } from "./contextGeneration";
 import { passiveRenderTraceAttrs, takePassiveRenderCounts } from "./passiveRenderCounts";
 import { elideSeenSendersInMessages, openSenderLedger, senderLedgerPath } from "./senderLedger";
 import { resolvePassiveAx } from "./passiveAxGate";
@@ -285,9 +285,11 @@ import {
   describeAppliedWakeRecycle,
   describeRecycledWakeLogLine,
   isExplicitHumanResumePrompt,
+  mergeSessionLifecycleFacts,
   planWakeSessionRecycle,
   recycleThresholdTraceAttrs,
   readRuntimeSessionResumeFacts,
+  resolveWakeRecycleConfig,
   type ColdIdleSkipReason,
   type ColdIdleVerdict,
   type SessionResumeFacts,
@@ -305,6 +307,7 @@ import {
   describeWarmRecycleStopped,
   resolveWarmRecycleConfig,
   warmRecycleCoversRuntime,
+  warmRecycleDeclineTtlMs,
   warmRecycleSenderKind,
   type WarmRecycleCancelReason,
   type WarmRecycleMark,
@@ -2234,7 +2237,7 @@ export class AgentProcessManager {
   /** Agents whose silent background tasks are being checked (one tree read at a time). */
   private readonly backgroundTaskChecks = new Set<string>();
   /** RFC 070 §6.5: sessions marked for a warm recycle, and the stops the next start decides on (wakeRecycleWarm.ts). */
-  private readonly warmRecycle = new WarmRecycleMarks();
+  private readonly warmRecycle = new WarmRecycleMarks(undefined, () => this.clockNow());
   /** #wg-ax:#3: prior sessions whose recycled replacement failed before startup readiness (shared with OarAgentHost). */
   readonly wakeRecycleFailures = new WakeRecycleFailureMemory(() => this.clockNow());
   /** The cold-idle transcript read in flight per agent (reconcileColdIdle): at most one. */
@@ -4779,7 +4782,8 @@ export class AgentProcessManager {
 
   /** The async half of reconcileColdIdle: read the facts, decide again, stop. */
   private async checkColdIdle(agentId: string, ap: AgentProcess, sessionId: string, trigger: RuntimeSpecReconcileTrigger): Promise<ColdIdleOutcome> {
-    const facts = await this.readSessionResumeFacts(ap.config.runtime ?? "claude", sessionId, this.runtimeSessionHomeDir);
+    const rawFacts = await this.readSessionResumeFacts(ap.config.runtime ?? "claude", sessionId, this.runtimeSessionHomeDir);
+    const facts = mergeSessionLifecycleFacts(rawFacts, readSessionLifecycleStats(ap.cliTransportDir, sessionId));
     // Decided again from scratch: the read took time.
     if (this.agents.get(agentId) !== ap || ap.exit.kind !== "live") return "not_idle";
     if (ap.gatedSteering.expectedTerminationReason !== null) return "stopping";
@@ -8194,13 +8198,18 @@ export class AgentProcessManager {
       config: runtimeConfig,
       hasResumePrompt: isExplicitHumanResumePrompt(resumePrompt),
       homeDir: this.runtimeSessionHomeDir,
+      readLifecycleStats: () => (runtimeConfig.sessionId
+        ? readSessionLifecycleStats(buildCliTransportDir(this.slockHome, agentId, launchId), runtimeConfig.sessionId)
+        : null),
       warmStop,
       priorRecycleFailed: this.wakeRecycleFailures.hasFailed(agentId, runtimeConfig.sessionId),
     });
-    // A warm stop this start resumed anyway (a resume prompt, a runtime-profile
-    // control, unknown facts): marking that session again would stop it after
-    // every turn end only for the next start to resume it again.
-    if (warmStop && wakeRecycle.action === "resume") this.warmRecycle.decline(agentId, warmStop.sessionId);
+    // A warm stop this start resumed anyway: transient caller/profile vetoes
+    // suppress re-marking for a bounded TTL (preventing tight stop/resume loops
+    // without blacklisting the session forever); structural vetoes stay sticky.
+    if (warmStop && wakeRecycle.action === "resume") {
+      this.warmRecycle.decline(agentId, warmStop.sessionId, { ttlMs: warmRecycleDeclineTtlMs(wakeRecycle.reason) });
+    }
     if (wakeRecycle.action === "resume") {
       // RFC 070 observability: the recycle's resume reason (env off switch, warm
       // cache, small context, unreadable transcript, ...) was a local log line
@@ -14260,8 +14269,11 @@ export class AgentProcessManager {
         host: "legacy",
       });
     }
+    const nowMs = this.clockNow();
+    const sessionAgeMs = state?.sessionStartedAtMs != null ? Math.max(0, nowMs - state.sessionStartedAtMs) : null;
+    const compactionCount = state?.compactionCount ?? 0;
     const decision = state && sessionId && !state.inFlight && !state.attempting && !this.warmRecycle.declined(agentId, sessionId) && !priorRecycleYielded && this.warmRecycleStoppable(agentId, ap)
-      ? decideWarmRecycleMark(config, state.facts)
+      ? decideWarmRecycleMark(config, { ...state.facts, sessionAgeMs, compactionCount })
       : null;
     if (!sessionId || !decision?.mark) {
       // This turn end decides again: a mark an earlier one left is not kept past it.
@@ -14272,13 +14284,18 @@ export class AgentProcessManager {
     }
     // A mark cancelled before its stop (a delivery, another turn) skipped its
     // turn end's compaction: this turn end is compaction's, below the ceiling
-    // (asked once; the turn end after it may mark again).
+    // (asked once; the turn end after it may mark again) — unless the session
+    // has already hit its compaction cap, where warm recycle must win instead
+    // of compacting again and resetting the token counter.
+    const compactionCapReached = typeof config.maxCompactions === "number"
+      && config.maxCompactions > 0
+      && compactionCount >= config.maxCompactions;
     const yieldToCompaction = this.warmRecycle.takeYield(agentId, sessionId);
-    if (yieldToCompaction && decision.band === "quiet") {
+    if (yieldToCompaction && decision.band === "quiet" && !compactionCapReached && decision.trigger !== "compaction_limit") {
       this.warmRecycle.cancel(agentId);
       return false;
     }
-    const mark: WarmRecycleMark = { sessionId, contextTokens: decision.contextTokens, windowTokens: decision.windowTokens, band: decision.band, markedAtMs: this.clockNow() };
+    const mark: WarmRecycleMark = { sessionId, contextTokens: decision.contextTokens, windowTokens: decision.windowTokens, band: decision.band, markedAtMs: nowMs };
     this.warmRecycle.mark(agentId, mark, decision.band === "quiet" ? { quietMs: config.quietMs, onQuiet: () => this.stopForWarmRecycle(agentId, ap) } : null);
     const described = describeWarmRecycleMarked(this.warmRecycleTraceBase(agentId, ap), mark, config);
     this.recordDaemonEvent(WARM_RECYCLE_MARKED_EVENT, described.attrs);
@@ -14360,6 +14377,25 @@ export class AgentProcessManager {
     if (!config.enabled) return;
     const state = (ap.turnEndCompaction ??= createLegacyTurnEndCompactionState());
     if (state.inFlight || state.attempting) return;
+    const maxCompactions = resolveWakeRecycleConfig(ap.config.envVars).maxCompactions;
+    if (maxCompactions !== undefined && state.compactionCount >= maxCompactions) {
+      const sessionId = ap.sessionId || ap.driver.currentSessionId || null;
+      const key = `${sessionId ?? ""}:compaction_limit_reached`;
+      if (state.lastSkipKey !== key) {
+        state.lastSkipKey = key;
+        this.recordDaemonEvent(TURN_END_COMPACTION_EVENT, {
+          agentId,
+          launchId: ap.launchId || undefined,
+          runtime: ap.config.runtime,
+          host: "legacy",
+          ...turnEndCompactionTraceAttrs(config, state.facts),
+          compaction_count: state.compactionCount,
+          max_compactions: maxCompactions,
+          outcome: "skipped:compaction_limit_reached",
+        });
+      }
+      return;
+    }
     // In-process runtimes (Pi, Built-in, Kimi SDK) compact through their own API, not a `/compact` turn.
     if (ap.runtime.compactAtTurnEnd && ap.runtime.turnEndContextFacts) {
       void this.compactThroughDriverAtTurnEnd(agentId, ap, config, state);
@@ -16395,6 +16431,14 @@ export class AgentProcessManager {
           this.dropPendingModelSeen(agentId, ap, { reason: "session_changed", nextSessionId: event.sessionId });
           this.releaseUnconfirmedFocusBodies(agentId, ap, "session_changed", event.sessionId);
           ap.sessionId = event.sessionId;
+          const lifecycleStats = readSessionLifecycleStats(ap.cliTransportDir, event.sessionId);
+          const compactionState = (ap.turnEndCompaction ??= createLegacyTurnEndCompactionState());
+          const sessionChanged = Boolean(previousSessionId && previousSessionId !== event.sessionId);
+          compactionState.sessionStartedAtMs = lifecycleStats?.startedAtMs
+            ?? (sessionChanged ? this.clockNow() : (compactionState.sessionStartedAtMs ?? this.clockNow()));
+          compactionState.compactionCount = sessionChanged
+            ? (lifecycleStats?.compactionCount ?? 0)
+            : Math.max(compactionState.compactionCount, lifecycleStats?.compactionCount ?? 0);
           this.serverContext.noteSession(agentId, ap.processInstanceId, event.sessionId);
           this.inboxRows.noteSession(agentId, event.sessionId);
           if (ap.standingPrompt) {
@@ -16518,7 +16562,9 @@ export class AgentProcessManager {
           ap.contextId = contextId;
           // A later resume of this session must not get the pre-compaction id;
           // a failed write forgets the session instead.
-          if (ap.sessionId) rememberSessionContext(ap.cliTransportDir, ap.sessionId, contextId);
+          const compactionState = (ap.turnEndCompaction ??= createLegacyTurnEndCompactionState());
+          compactionState.compactionCount += 1;
+          if (ap.sessionId) rememberSessionContext(ap.cliTransportDir, ap.sessionId, contextId, {}, { incrementCompaction: true });
         }
         if (ap) this.recordRuntimeTraceEvent(agentId, ap, "runtime.context_compaction.started", { compaction_cycle_id_present: event.cycleId !== undefined });
         // Read before the compaction gate below marks the agent busy.

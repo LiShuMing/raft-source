@@ -17,7 +17,7 @@
 import type { ContextUsageCapability } from "@botiverse/oar";
 import type { AgentConfig } from "@botiverse/raft-shared";
 import type { TurnEndContextFacts } from "./turnEndCompaction";
-import { parsePositiveInteger, resolveWakeRecycleConfig, runtimeSessionTranscriptReadable, summarySuppliesResumeFacts, type WarmRecycleStop } from "./wakeSessionRecycle";
+import { parseOptionalPositiveCap, parsePositiveInteger, resolveWakeRecycleConfig, runtimeSessionTranscriptReadable, summarySuppliesResumeFacts, type WarmRecycleStop } from "./wakeSessionRecycle";
 
 /** The turn-end compaction gate's sizes (turnEndCompaction.ts): the same sessions, one of the two acts. */
 export const DEFAULT_WARM_RECYCLE_MIN_CONTEXT_TOKENS = 250_000;
@@ -26,6 +26,8 @@ export const DEFAULT_WARM_RECYCLE_MIN_WINDOW_TOKENS = 400_000;
 export const DEFAULT_WARM_RECYCLE_QUIET_MS = 2 * 60_000;
 /** Past this the session is stopped at the first clean turn end, with no wait. */
 export const DEFAULT_WARM_RECYCLE_CEILING_TOKENS = 500_000;
+/** How long a transient warm-recycle decline (e.g. one-off explicit resume prompt) suppresses re-marking (30m). */
+export const DEFAULT_WARM_RECYCLE_DECLINE_TTL_MS = 30 * 60_000;
 
 export const WARM_RECYCLE_MARKED_EVENT = "daemon.agent.wake_recycle.warm_marked";
 export const WARM_RECYCLE_STOPPED_EVENT = "daemon.agent.wake_recycle.warm_stopped";
@@ -37,6 +39,35 @@ export interface WarmRecycleConfig {
   minWindowTokens: number;
   quietMs: number;
   ceilingTokens: number;
+  /** Optional fraction of windowTokens for quiet warm recycle (0 < r < 1); combined with minContextTokens via Math.min. */
+  windowRatio?: number;
+  /** Optional fraction of windowTokens for immediate ceiling stop (0 < r < 1); combined with ceilingTokens via Math.min. */
+  ceilingRatio?: number;
+  /** Optional hard session age cap (ms); marks quiet at a clean turn end once reached. */
+  maxSessionAgeMs?: number;
+  /** Optional cumulative compaction cap; marks warm recycle at a clean turn end once reached. */
+  maxCompactions?: number;
+}
+
+function parseUnitRatio(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim().toLowerCase();
+  if (!trimmed || trimmed === "0" || trimmed === "off" || trimmed === "false") return undefined;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) && parsed > 0 && parsed < 1 ? parsed : undefined;
+}
+
+/**
+ * Decline lifetime when a start resumes a warm-stopped session anyway.
+ * Transient caller/profile vetoes (`explicit_resume_prompt`, `runtime_profile_control`)
+ * suppress re-marking for 30m (preventing immediate stop/resume loops while avoiding
+ * permanent session blacklisting); structural failures stay declined for the session.
+ */
+export function warmRecycleDeclineTtlMs(reason: string): number | null {
+  if (reason === "explicit_resume_prompt" || reason === "runtime_profile_control") {
+    return DEFAULT_WARM_RECYCLE_DECLINE_TTL_MS;
+  }
+  return null;
 }
 
 /**
@@ -50,6 +81,10 @@ export function resolveWarmRecycleConfig(
 ): WarmRecycleConfig {
   const pick = (key: string): string | undefined => config.envVars?.[key] ?? processEnv[key];
   const minContextTokens = parsePositiveInteger(pick("RAFT_WAKE_RECYCLE_WARM_MIN_CONTEXT_TOKENS")) ?? DEFAULT_WARM_RECYCLE_MIN_CONTEXT_TOKENS;
+  const windowRatio = parseUnitRatio(pick("RAFT_WAKE_RECYCLE_WARM_WINDOW_RATIO"));
+  const ceilingRatio = parseUnitRatio(pick("RAFT_WAKE_RECYCLE_WARM_CEILING_RATIO"));
+  const maxSessionAgeMs = parseOptionalPositiveCap(pick("RAFT_WAKE_RECYCLE_MAX_SESSION_AGE_MS"));
+  const maxCompactions = parseOptionalPositiveCap(pick("RAFT_WAKE_RECYCLE_MAX_COMPACTIONS"));
   return {
     enabled: config.wakeRecycleWarm === true && resolveWakeRecycleConfig(config.envVars, processEnv).enabled,
     minContextTokens,
@@ -57,6 +92,10 @@ export function resolveWarmRecycleConfig(
     quietMs: parsePositiveInteger(pick("RAFT_WAKE_RECYCLE_WARM_QUIET_MS")) ?? DEFAULT_WARM_RECYCLE_QUIET_MS,
     // A ceiling below the threshold would stop every marked session at once: never below it.
     ceilingTokens: Math.max(minContextTokens, parsePositiveInteger(pick("RAFT_WAKE_RECYCLE_WARM_CEILING_TOKENS")) ?? DEFAULT_WARM_RECYCLE_CEILING_TOKENS),
+    ...(windowRatio !== undefined ? { windowRatio } : {}),
+    ...(ceilingRatio !== undefined ? { ceilingRatio } : {}),
+    ...(maxSessionAgeMs !== undefined ? { maxSessionAgeMs } : {}),
+    ...(maxCompactions !== undefined ? { maxCompactions } : {}),
   };
 }
 
@@ -85,22 +124,80 @@ export type WarmRecycleBand = WarmRecycleStop["band"];
 
 export type WarmRecycleSkipReason = "context_unknown" | "window_unknown" | "window_too_small" | "below_threshold";
 
+export type WarmRecycleMarkTrigger = "compaction_limit" | "session_age";
+
 export type WarmRecycleMarkDecision =
-  | { mark: true; band: WarmRecycleBand; contextTokens: number; windowTokens: number }
+  | { mark: true; band: WarmRecycleBand; contextTokens: number; windowTokens: number; trigger?: WarmRecycleMarkTrigger }
   | { mark: false; reason: WarmRecycleSkipReason };
 
-/** The size half of the mark, over the turn-end compaction gate's facts. Unknown facts never mark. */
-export function decideWarmRecycleMark(config: WarmRecycleConfig, facts: TurnEndContextFacts): WarmRecycleMarkDecision {
-  if (facts.contextTokens === null) return { mark: false, reason: "context_unknown" };
-  if (facts.windowTokens === null) return { mark: false, reason: "window_unknown" };
-  if (facts.windowTokens < config.minWindowTokens) return { mark: false, reason: "window_too_small" };
-  if (facts.contextTokens <= config.minContextTokens) return { mark: false, reason: "below_threshold" };
-  return {
-    mark: true,
-    band: facts.contextTokens > config.ceilingTokens ? "ceiling" : "quiet",
-    contextTokens: facts.contextTokens,
-    windowTokens: facts.windowTokens,
-  };
+export type WarmRecycleTurnEndFacts = TurnEndContextFacts & {
+  /** Session lifetime in ms at turn end, when known. */
+  sessionAgeMs?: number | null;
+  /** Cumulative compactions in this session at turn end, when known. */
+  compactionCount?: number | null;
+};
+
+/**
+ * The size & lifespan half of the mark, over the turn-end compaction gate's facts.
+ * Unknown facts never mark unless an explicit compaction/age cap is exceeded.
+ */
+export function decideWarmRecycleMark(config: WarmRecycleConfig, facts: WarmRecycleTurnEndFacts): WarmRecycleMarkDecision {
+  const compactionExceeded = typeof config.maxCompactions === "number"
+    && config.maxCompactions > 0
+    && typeof facts.compactionCount === "number"
+    && facts.compactionCount >= config.maxCompactions;
+  const ageExceeded = typeof config.maxSessionAgeMs === "number"
+    && config.maxSessionAgeMs > 0
+    && typeof facts.sessionAgeMs === "number"
+    && Number.isFinite(facts.sessionAgeMs)
+    && facts.sessionAgeMs >= config.maxSessionAgeMs;
+
+  let skipReason: WarmRecycleSkipReason = "below_threshold";
+  if (facts.contextTokens === null) {
+    skipReason = "context_unknown";
+  } else if (facts.windowTokens === null) {
+    skipReason = "window_unknown";
+  } else if (facts.windowTokens < config.minWindowTokens) {
+    skipReason = "window_too_small";
+  } else {
+    const effectiveMin = config.windowRatio !== undefined
+      ? Math.min(config.minContextTokens, Math.floor(facts.windowTokens * config.windowRatio))
+      : config.minContextTokens;
+    const effectiveCeiling = Math.max(
+      effectiveMin,
+      config.ceilingRatio !== undefined
+        ? Math.min(config.ceilingTokens, Math.floor(facts.windowTokens * config.ceilingRatio))
+        : config.ceilingTokens,
+    );
+    if (facts.contextTokens > effectiveMin) {
+      return {
+        mark: true,
+        band: facts.contextTokens > effectiveCeiling || compactionExceeded ? "ceiling" : "quiet",
+        contextTokens: facts.contextTokens,
+        windowTokens: facts.windowTokens,
+      };
+    }
+  }
+
+  if (compactionExceeded) {
+    return {
+      mark: true,
+      band: facts.compactionCount! > config.maxCompactions! ? "ceiling" : "quiet",
+      contextTokens: facts.contextTokens ?? 0,
+      windowTokens: facts.windowTokens ?? 0,
+      trigger: "compaction_limit",
+    };
+  }
+  if (ageExceeded) {
+    return {
+      mark: true,
+      band: "quiet",
+      contextTokens: facts.contextTokens ?? 0,
+      windowTokens: facts.windowTokens ?? 0,
+      trigger: "session_age",
+    };
+  }
+  return { mark: false, reason: skipReason };
 }
 
 export interface WarmRecycleMark {
@@ -144,12 +241,15 @@ const realWarmRecycleTimers: WarmRecycleTimers = {
  */
 export class WarmRecycleMarks {
   private readonly marks = new Map<string, { mark: WarmRecycleMark; stoppedAtMs: number | null; timer: unknown }>();
-  /** agentId -> the session a start resumed although its stop was remembered. */
-  private readonly declinedSessions = new Map<string, string>();
+  /** agentId -> the session a start resumed although its stop was remembered, with optional TTL expiry. */
+  private readonly declinedSessions = new Map<string, { sessionId: string; expiresAtMs: number | null }>();
   /** agentId -> the session whose pending mark was cancelled: its next turn end goes to compaction. */
   private readonly yields = new Map<string, string>();
 
-  constructor(private readonly timers: WarmRecycleTimers = realWarmRecycleTimers) {}
+  constructor(
+    private readonly timers: WarmRecycleTimers = realWarmRecycleTimers,
+    private readonly now: () => number = Date.now,
+  ) {}
 
   /** Mark the agent's session; `onQuiet` runs after `quietMs` unless cancelled first (not armed when null: the caller stops now). */
   mark(agentId: string, mark: WarmRecycleMark, quiet: { quietMs: number; onQuiet: () => void } | null): void {
@@ -196,13 +296,27 @@ export class WarmRecycleMarks {
     return { sessionId: entry.mark.sessionId, stoppedAtMs: entry.stoppedAtMs, contextTokens: entry.mark.contextTokens, band: entry.mark.band };
   }
 
-  /** A start took this session's remembered stop and resumed it anyway: never mark it again. */
-  decline(agentId: string, sessionId: string): void {
-    this.declinedSessions.set(agentId, sessionId);
+  /**
+   * A start took this session's remembered stop and resumed it anyway: skip
+   * re-marking it (indefinitely when `ttlMs` is null, or until `now + ttlMs`
+   * for transient vetoes such as a one-off explicit resume prompt).
+   */
+  decline(agentId: string, sessionId: string, options?: { ttlMs?: number | null }): void {
+    const ttlMs = options?.ttlMs ?? null;
+    this.declinedSessions.set(agentId, {
+      sessionId,
+      expiresAtMs: ttlMs !== null && ttlMs > 0 ? this.now() + ttlMs : null,
+    });
   }
 
   declined(agentId: string, sessionId: string): boolean {
-    return this.declinedSessions.get(agentId) === sessionId;
+    const entry = this.declinedSessions.get(agentId);
+    if (!entry || entry.sessionId !== sessionId) return false;
+    if (entry.expiresAtMs !== null && this.now() >= entry.expiresAtMs) {
+      this.declinedSessions.delete(agentId);
+      return false;
+    }
+    return true;
   }
 
   /** At a turn end: whether this session's turn end goes to compaction after a cancelled mark. Asked once: it is gone after this. */

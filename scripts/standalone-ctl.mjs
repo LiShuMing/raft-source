@@ -28,12 +28,24 @@ import { fileURLToPath } from "node:url";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SERVER_DIR = path.join(REPO_ROOT, "packages", "server");
 const DEFAULT_WEB_DIST = path.join(REPO_ROOT, "packages", "web", "dist");
+const DAEMON_RUNNER_ENTRY = path.join(REPO_ROOT, "packages", "daemon", "dist", "standaloneRunner.js");
+const REPO_STATE_DIR = path.join(REPO_ROOT, ".raft-standalone");
 
-const stateDir = path.resolve(process.env.RAFT_STANDALONE_DIR?.trim() || path.join(os.homedir(), ".raft-standalone"));
-const port = Number(process.env.RAFT_STANDALONE_PORT?.trim() || "5280");
-const host = process.env.RAFT_STANDALONE_HOST?.trim() || "127.0.0.1";
-const webDist = path.resolve(process.env.RAFT_STANDALONE_WEB_DIST?.trim() || DEFAULT_WEB_DIST);
-const htmlPreview = process.env.RAFT_STANDALONE_HTML_PREVIEW?.trim() || "offline-static";
+function resolveDefaultStateDir() {
+  if (process.env.RAFT_STANDALONE_DIR?.trim()) return path.resolve(process.env.RAFT_STANDALONE_DIR.trim());
+  // Prefer an active repo-local `.raft-standalone` profile (created by `start.sh` or local deploy)
+  // over `~/.raft-standalone` so operator commands target the actual running state dir.
+  if (existsSync(path.join(REPO_STATE_DIR, "service.json")) || existsSync(REPO_STATE_DIR)) {
+    return REPO_STATE_DIR;
+  }
+  return path.join(os.homedir(), ".raft-standalone");
+}
+
+const stateDir = resolveDefaultStateDir();
+const envPort = process.env.RAFT_STANDALONE_PORT?.trim();
+const envHost = process.env.RAFT_STANDALONE_HOST?.trim();
+const envWebDist = process.env.RAFT_STANDALONE_WEB_DIST?.trim();
+const envHtmlPreview = process.env.RAFT_STANDALONE_HTML_PREVIEW?.trim();
 const logFile = process.env.RAFT_STANDALONE_LOG_FILE?.trim() || "/tmp/raft-standalone.log";
 const nodeBin = process.env.RAFT_NODE_BIN?.trim()
   || (existsSync("/tmp/raft-node24/bin/node") ? "/tmp/raft-node24/bin/node" : process.execPath);
@@ -131,10 +143,76 @@ function rotateLogIfNeeded(filePath, maxBytes = 20 * 1024 * 1024, maxFiles = 3) 
   }
 }
 
+function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return "?";
+  const mins = Math.floor(ms / 60_000);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 48) return `${hours}h${mins % 60}m`;
+  const days = Math.floor(hours / 24);
+  return `${days}d${hours % 24}h`;
+}
+
+function buildFreshnessCheck(state) {
+  const startedMs = state?.startedAt ? Date.parse(state.startedAt) : Number.NaN;
+  const artifacts = [
+    ["daemon", DAEMON_RUNNER_ENTRY],
+    ["web", path.join(envWebDist ? path.resolve(envWebDist) : (state?.webDist || DEFAULT_WEB_DIST), "index.html")],
+  ];
+  let newestMs = 0;
+  let newestLabel = null;
+  for (const [label, file] of artifacts) {
+    try {
+      const mtimeMs = statSync(file).mtimeMs;
+      if (mtimeMs > newestMs) {
+        newestMs = mtimeMs;
+        newestLabel = label;
+      }
+    } catch { /* missing artifact */ }
+  }
+  if (!Number.isFinite(startedMs) || newestMs === 0) return "unknown";
+  if (newestMs > startedMs + 1_000) {
+    return `STALE (${newestLabel} built ${new Date(newestMs).toISOString()} > server started ${state.startedAt}; restart required)`;
+  }
+  return `up to date (uptime ${formatDuration(Date.now() - startedMs)})`;
+}
+
+async function readOarSessionSnapshots() {
+  const computersDir = path.join(stateDir, "computers");
+  const rows = [];
+  try {
+    for (const comp of await readdir(computersDir, { withFileTypes: true })) {
+      if (!comp.isDirectory()) continue;
+      const summaryDir = path.join(computersDir, comp.name, "agent-session-summaries");
+      let entries;
+      try { entries = await readdir(summaryDir, { withFileTypes: true }); } catch { continue; }
+      for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+        try {
+          const parsed = JSON.parse(await readFile(path.join(summaryDir, entry.name), "utf8"));
+          rows.push({
+            agentId: entry.name.replace(/\.json$/, "").slice(0, 8),
+            runtime: parsed.runtime ?? "?",
+            sessionId: String(parsed.sessionId ?? "?").slice(0, 8),
+            tokens: parsed.context?.tokens ?? null,
+            window: parsed.context?.window ?? null,
+            turns: parsed.turns?.count ?? 0,
+            compactions: parsed.compactions?.count ?? 0,
+            startedAt: parsed.startedAt ?? null,
+            lastActivityAt: parsed.lastActivityAt ?? parsed.updatedAt ?? null,
+          });
+        } catch { /* ignore unreadable summary */ }
+      }
+    }
+  } catch { /* ignore */ }
+  return rows;
+}
+
 async function cmdStatus() {
   const state = await readServiceState();
   const pidAlive = state?.pid ? isPidAlive(state.pid) : false;
-  const origin = `http://127.0.0.1:${port}`;
+  const effectivePort = Number(envPort || state?.port || "5280");
+  const origin = `http://127.0.0.1:${effectivePort}`;
   const health = await fetchJson(`${origin}/health`);
   const policy = await fetchJson(`${origin}/api/privacy-policy`);
 
@@ -150,10 +228,24 @@ async function cmdStatus() {
   ];
 
   console.log(`State directory : ${stateDir}`);
-  console.log(`Service state   : ${state ? `pid=${state.pid} (${pidAlive ? "alive" : "stale"}) port=${state.port} host=${state.host ?? "?"} htmlPreview=${state.htmlPreview ?? "?"}` : "none"}`);
+  console.log(`Service state   : ${state ? `pid=${state.pid} (${pidAlive ? "alive" : "stale"}) port=${state.port} host=${state.host ?? "?"} htmlPreview=${state.htmlPreview ?? "?"} startedAt=${state.startedAt ?? "?"}` : "none"}`);
+  console.log(`Build freshness : ${buildFreshnessCheck(state)}`);
   console.log(`Health (${origin}/health) : ${health.ok ? JSON.stringify(health.body) : `unreachable (${health.error ?? health.status})`}`);
   if (policy.ok) {
     console.log(`Privacy policy  : mode=${policy.body.deploymentMode} htmlPreview=${policy.body.htmlPreview}`);
+  }
+  const sessions = await readOarSessionSnapshots();
+  if (sessions.length > 0) {
+    const now = Date.now();
+    console.log("\nTracked OAR agent sessions:");
+    for (const s of sessions) {
+      const startMs = s.startedAt ? Date.parse(s.startedAt) : Number.NaN;
+      const actMs = s.lastActivityAt ? Date.parse(s.lastActivityAt) : Number.NaN;
+      const age = Number.isFinite(startMs) ? formatDuration(now - startMs) : "legacy";
+      const idle = Number.isFinite(actMs) ? formatDuration(now - actMs) : "?";
+      const ctx = s.tokens != null ? `${Math.round(s.tokens / 1000)}k/${s.window ? `${Math.round(s.window / 1000)}k` : "?"}` : "unknown";
+      console.log(`  agent=${s.agentId} rt=${s.runtime.padEnd(11)} sid=${s.sessionId} ctx=${ctx.padEnd(10)} turns=${String(s.turns).padEnd(3)} compacts=${s.compactions} age=${age.padEnd(6)} idle=${idle}`);
+    }
   }
   console.log("\nStorage breakdown:");
   let total = 0;
@@ -237,6 +329,12 @@ async function cmdPrune(apply) {
 
 async function cmdRestart() {
   const state = await readServiceState();
+  // Preserve existing host/port/htmlPreview/webDist from service.json when not explicitly overridden via env.
+  const effectivePort = Number(envPort || state?.port || "5280");
+  const effectiveHost = envHost || state?.host || "127.0.0.1";
+  const effectiveWebDist = path.resolve(envWebDist || state?.webDist || DEFAULT_WEB_DIST);
+  const effectiveHtmlPreview = envHtmlPreview || state?.htmlPreview || "offline-static";
+
   if (state?.pid && isPidAlive(state.pid)) {
     console.log(`Stopping standalone server PID ${state.pid}...`);
     process.kill(state.pid, "SIGTERM");
@@ -268,26 +366,20 @@ async function cmdRestart() {
         ...process.env,
         NODE_ENV: "production",
         RAFT_STANDALONE_DIR: stateDir,
-        RAFT_STANDALONE_HOST: host,
-        RAFT_STANDALONE_PORT: String(port),
-        RAFT_STANDALONE_WEB_DIST: webDist,
-        RAFT_STANDALONE_HTML_PREVIEW: htmlPreview,
-        // Tuned recycle/compaction defaults for multi-agent long-running sessions (overridable via operator env).
-        RAFT_WAKE_RECYCLE_WARM_MIN_CONTEXT_TOKENS: process.env.RAFT_WAKE_RECYCLE_WARM_MIN_CONTEXT_TOKENS ?? "150000",
-        RAFT_WAKE_RECYCLE_WARM_CEILING_TOKENS: process.env.RAFT_WAKE_RECYCLE_WARM_CEILING_TOKENS ?? "300000",
-        RAFT_TURN_END_COMPACTION_MIN_CONTEXT_TOKENS: process.env.RAFT_TURN_END_COMPACTION_MIN_CONTEXT_TOKENS ?? "160000",
-        RAFT_WAKE_RECYCLE_MIN_CONTEXT_TOKENS: process.env.RAFT_WAKE_RECYCLE_MIN_CONTEXT_TOKENS ?? "96000",
-        RAFT_WAKE_RECYCLE_MIN_COLD_GAP_MS: process.env.RAFT_WAKE_RECYCLE_MIN_COLD_GAP_MS ?? "1800000",
+        RAFT_STANDALONE_HOST: effectiveHost,
+        RAFT_STANDALONE_PORT: String(effectivePort),
+        RAFT_STANDALONE_WEB_DIST: effectiveWebDist,
+        RAFT_STANDALONE_HTML_PREVIEW: effectiveHtmlPreview,
         PATH: `${path.dirname(nodeBin)}:${process.env.PATH ?? ""}`,
       },
     });
     child.unref();
-    console.log(`Launched standalone server (setsid pid=${child.pid}) -> ${logFile}`);
+    console.log(`Launched standalone server (setsid pid=${child.pid}, host=${effectiveHost}, port=${effectivePort}, htmlPreview=${effectiveHtmlPreview}) -> ${logFile}`);
   } finally {
     closeSync(outFd);
   }
 
-  const origin = `http://127.0.0.1:${port}`;
+  const origin = `http://127.0.0.1:${effectivePort}`;
   for (let i = 1; i <= 30; i += 1) {
     const health = await fetchJson(`${origin}/health`, 1_500);
     if (health.ok) {

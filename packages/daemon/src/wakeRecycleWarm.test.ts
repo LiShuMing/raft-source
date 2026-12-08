@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test, vi } from "vitest";
 import {
+  DEFAULT_WARM_RECYCLE_DECLINE_TTL_MS,
   WarmRecycleMarks,
   decideWarmRecycleMark,
   describeWarmRecycleCancelled,
@@ -13,6 +14,7 @@ import {
   describeWarmRecycleStopped,
   resolveWarmRecycleConfig,
   warmRecycleCoversRuntime,
+  warmRecycleDeclineTtlMs,
   warmRecycleSenderKind,
   type WarmRecycleConfig,
   type WarmRecycleMark,
@@ -207,4 +209,60 @@ test("§6.5: trace attributes and the one log line of each step", () => {
   const notIdle = describeWarmRecycleCancelled(base, mark(), 121_000, { reason: "not_idle" });
   assert.deepEqual(notIdle.attrs, { ...base, context_tokens: 300_000, band: "quiet", waited_ms: 120_000, reason: "not_idle" });
   assert.equal(notIdle.logLine, "[WakeRecycle] warm cancel: agent agent-1 session session-1, not_idle, waited 120000ms, band quiet, 300000 context tokens (legacy); the session continues");
+});
+
+test("windowRatio/ceilingRatio protect 200K models while keeping 1M models capped at absolute thresholds", () => {
+  const cfg = resolveWarmRecycleConfig(
+    { wakeRecycleWarm: true },
+    {
+      RAFT_WAKE_RECYCLE_WARM_MIN_CONTEXT_TOKENS: "150000",
+      RAFT_WAKE_RECYCLE_WARM_CEILING_TOKENS: "300000",
+      RAFT_WAKE_RECYCLE_WARM_MIN_WINDOW_TOKENS: "128000",
+      RAFT_WAKE_RECYCLE_WARM_WINDOW_RATIO: "0.60",
+      RAFT_WAKE_RECYCLE_WARM_CEILING_RATIO: "0.80",
+      RAFT_WAKE_RECYCLE_MAX_SESSION_AGE_MS: "86400000",
+      RAFT_WAKE_RECYCLE_MAX_COMPACTIONS: "2",
+    },
+  );
+  // 200K window: 60% = 120K (quiet), 80% = 160K (ceiling).
+  assert.deepEqual(decideWarmRecycleMark(cfg, { contextTokens: 120_000, windowTokens: 200_000 }), { mark: false, reason: "below_threshold" });
+  assert.deepEqual(decideWarmRecycleMark(cfg, { contextTokens: 125_000, windowTokens: 200_000 }), { mark: true, band: "quiet", contextTokens: 125_000, windowTokens: 200_000 });
+  assert.deepEqual(decideWarmRecycleMark(cfg, { contextTokens: 165_000, windowTokens: 200_000 }), { mark: true, band: "ceiling", contextTokens: 165_000, windowTokens: 200_000 });
+  // 1M window: min(150K, 600K) = 150K (quiet), min(300K, 800K) = 300K (ceiling).
+  assert.deepEqual(decideWarmRecycleMark(cfg, { contextTokens: 149_000, windowTokens: 1_000_000 }), { mark: false, reason: "below_threshold" });
+  assert.deepEqual(decideWarmRecycleMark(cfg, { contextTokens: 151_000, windowTokens: 1_000_000 }), { mark: true, band: "quiet", contextTokens: 151_000, windowTokens: 1_000_000 });
+  assert.deepEqual(decideWarmRecycleMark(cfg, { contextTokens: 301_000, windowTokens: 1_000_000 }), { mark: true, band: "ceiling", contextTokens: 301_000, windowTokens: 1_000_000 });
+  // Compaction cap triggers even after compaction reset context to 20K (or null).
+  assert.deepEqual(
+    decideWarmRecycleMark(cfg, { contextTokens: 20_000, windowTokens: 1_000_000, compactionCount: 2 }),
+    { mark: true, band: "quiet", contextTokens: 20_000, windowTokens: 1_000_000, trigger: "compaction_limit" },
+  );
+  assert.deepEqual(
+    decideWarmRecycleMark(cfg, { contextTokens: null, windowTokens: null, compactionCount: 3 }),
+    { mark: true, band: "ceiling", contextTokens: 0, windowTokens: 0, trigger: "compaction_limit" },
+  );
+  // Session age cap triggers quiet mark even at 69K.
+  assert.deepEqual(
+    decideWarmRecycleMark(cfg, { contextTokens: 69_000, windowTokens: 1_000_000, sessionAgeMs: 86_400_000 }),
+    { mark: true, band: "quiet", contextTokens: 69_000, windowTokens: 1_000_000, trigger: "session_age" },
+  );
+});
+
+test("transient warm-recycle decline expires after TTL while structural decline stays sticky", () => {
+  let now = 1_000;
+  const marks = new WarmRecycleMarks(undefined, () => now);
+  assert.equal(warmRecycleDeclineTtlMs("explicit_resume_prompt"), DEFAULT_WARM_RECYCLE_DECLINE_TTL_MS);
+  assert.equal(warmRecycleDeclineTtlMs("runtime_profile_control"), DEFAULT_WARM_RECYCLE_DECLINE_TTL_MS);
+  assert.equal(warmRecycleDeclineTtlMs("session_facts_unavailable"), null);
+
+  marks.decline("agent-1", "session-1", { ttlMs: warmRecycleDeclineTtlMs("explicit_resume_prompt") });
+  assert.equal(marks.declined("agent-1", "session-1"), true);
+  now += 5 * 60_000;
+  assert.equal(marks.declined("agent-1", "session-1"), true, "still suppressed within 30m cooldown");
+  now += DEFAULT_WARM_RECYCLE_DECLINE_TTL_MS;
+  assert.equal(marks.declined("agent-1", "session-1"), false, "expires after TTL so session is not permanently blacklisted");
+
+  marks.decline("agent-1", "session-2", { ttlMs: warmRecycleDeclineTtlMs("session_facts_unavailable") });
+  now += 24 * 60 * 60_000;
+  assert.equal(marks.declined("agent-1", "session-2"), true, "structural failure stays declined");
 });

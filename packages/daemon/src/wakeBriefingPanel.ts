@@ -983,7 +983,7 @@ function objectsSection(objects: readonly ResolvedPanelObject[], budgetLeft: num
     let freshness = object.lastTs ? `last observed ${object.lastTs}` : "last observed earlier";
     if (object.rereadBody !== null) {
       body = object.rereadBody;
-      freshness = "current — re-read just now";
+      freshness = "current disk snapshot — call Read tool before Edit";
     } else if (object.isFile && body) {
       freshness += "; could not re-read, may be stale";
     }

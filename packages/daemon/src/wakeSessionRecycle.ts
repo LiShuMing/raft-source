@@ -125,6 +125,10 @@ export interface WakeRecycleConfig {
   minColdGap5mTierMs: number;
   /** With `tierGate`: the context floor once the gap is past the hour (`minColdGapMs`), tier known. */
   minContextTokensPastTier: number;
+  /** Optional hard session age cap (ms) at a cold wake / cold-idle boundary; unset/0 disables. */
+  maxSessionAgeMs?: number;
+  /** Optional cumulative compaction cap; unset/0 disables. */
+  maxCompactions?: number;
 }
 
 /** The cache lifetime a session's last cache write asked for (Claude reports it per request). */
@@ -182,6 +186,10 @@ export interface SessionResumeFacts {
   cacheTier?: CacheTier | null;
   /** Set when the facts came from the OAR host's session summary; the panel is built from it. */
   summary?: SessionSummary | null;
+  /** Earliest observed timestamp for this session (transcript head or OAR SessionSummary.startedAt). */
+  sessionStartedAtMs?: number | null;
+  /** Cumulative compactions recorded for this session (SessionSummary, sessions.json, or transcript tail). */
+  compactionCount?: number | null;
 }
 
 /**
@@ -191,7 +199,13 @@ export interface SessionResumeFacts {
  * reported; the summary windows feed the panel.
  */
 export function sessionSummaryResumeFacts(summary: SessionSummary | null, sessionId: string): SessionResumeFacts | null {
-  if (!summary || summary.sessionId !== sessionId || !summary.context) return null;
+  if (!summary || summary.sessionId !== sessionId) return null;
+  const compactionCount = summary.compactions.count;
+  // Without context size, only allow facts through when compactions were recorded
+  // (e.g. right after `compaction_ended` nulled `context`), so `maxCompactions`
+  // can still recycle while callers without `maxCompactions` resolve to
+  // `session_facts_unavailable`.
+  if (!summary.context && compactionCount <= 0) return null;
   // A turn that started and never ended (the daemon died mid-turn): its
   // activity is newer than the file says, so the facts are not known.
   if (summary.wake) {
@@ -201,11 +215,14 @@ export function sessionSummaryResumeFacts(summary: SessionSummary | null, sessio
   }
   const lastActivityAtMs = summary.lastActivityAt ? Date.parse(summary.lastActivityAt) : Number.NaN;
   if (!Number.isFinite(lastActivityAtMs)) return null;
+  const startedAtMs = summary.startedAt ? Date.parse(summary.startedAt) : Number.NaN;
   return {
     transcriptPath: null,
     lastActivityAtMs,
-    lastContextTokens: summary.context.tokens,
+    lastContextTokens: summary.context?.tokens ?? null,
     ...(summary.cacheTier ? { cacheTier: summary.cacheTier } : {}),
+    ...(Number.isFinite(startedAtMs) ? { sessionStartedAtMs: startedAtMs } : {}),
+    ...(compactionCount > 0 ? { compactionCount } : {}),
     summary,
   };
 }
@@ -219,8 +236,8 @@ export type WakeRecyclePlan =
     }
   | {
       action: "recycle";
-      /** `warm_recycle`: the session was stopped at a turn end for its size (`warm`), whatever the gap. */
-      reason: "cold_gap_large_context" | "warm_recycle";
+      /** Why the session is retired at wake. */
+      reason: "cold_gap_large_context" | "warm_recycle" | "session_age_exceeded" | "compaction_limit_exceeded";
       priorSessionId: string;
       idleMs: number;
       priorContextTokens: number;
@@ -338,6 +355,15 @@ export function parsePositiveInteger(value: string | undefined): number | undefi
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
+/** Parse an optional positive cap where explicit `"0"` / `"off"` disables an inherited default. */
+export function parseOptionalPositiveCap(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim().toLowerCase();
+  if (trimmed === "0" || trimmed === "off" || trimmed === "false") return undefined;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
 /**
  * Knobs. Recycling is on by default (RFC 070; the `constructed_wake_context`
  * server flag was retired on 2026-10-23 and `AgentConfig.constructedWakeContext`
@@ -351,6 +377,8 @@ export function resolveWakeRecycleConfig(
   options: { tierGate?: boolean } = {},
 ): WakeRecycleConfig {
   const pick = (key: string): string | undefined => agentEnvVars?.[key] ?? processEnv[key];
+  const maxSessionAgeMs = parseOptionalPositiveCap(pick("RAFT_WAKE_RECYCLE_MAX_SESSION_AGE_MS"));
+  const maxCompactions = parseOptionalPositiveCap(pick("RAFT_WAKE_RECYCLE_MAX_COMPACTIONS"));
   return {
     enabled: parseBooleanFlag(pick("RAFT_WAKE_RECYCLE")) !== false,
     minContextTokens: parsePositiveInteger(pick("RAFT_WAKE_RECYCLE_MIN_CONTEXT_TOKENS")) ?? DEFAULT_MIN_CONTEXT_TOKENS,
@@ -358,6 +386,8 @@ export function resolveWakeRecycleConfig(
     tierGate: options.tierGate === true,
     minColdGap5mTierMs: parsePositiveInteger(pick("RAFT_WAKE_RECYCLE_MIN_COLD_GAP_5M_TIER_MS")) ?? DEFAULT_MIN_COLD_GAP_5M_TIER_MS,
     minContextTokensPastTier: parsePositiveInteger(pick("RAFT_WAKE_RECYCLE_MIN_CONTEXT_TOKENS_PAST_TIER")) ?? DEFAULT_MIN_CONTEXT_TOKENS_PAST_TIER,
+    ...(maxSessionAgeMs !== undefined ? { maxSessionAgeMs } : {}),
+    ...(maxCompactions !== undefined ? { maxCompactions } : {}),
   };
 }
 
@@ -396,6 +426,38 @@ export function cacheTierFromUsage(usage: unknown): CacheTier | null {
   return null;
 }
 
+/** Bounded head read (4 KiB) to extract the session's earliest timestamp in O(1) I/O. */
+const TRANSCRIPT_HEAD_BYTES = 4 * 1024;
+
+function firstTimestampInLines(lines: readonly string[]): number | null {
+  for (const line of lines) {
+    if (!line) continue;
+    let record: Record<string, unknown>;
+    try {
+      record = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (!record || typeof record !== "object" || Array.isArray(record)) continue;
+    if (typeof record.timestamp === "string") {
+      const parsed = Date.parse(record.timestamp);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return null;
+}
+
+async function readRange(fd: Awaited<ReturnType<typeof open>>, offset: number, length: number): Promise<Buffer> {
+  const buffer = Buffer.alloc(length);
+  let bytesRead = 0;
+  while (bytesRead < length) {
+    const result = await fd.read(buffer, bytesRead, length - bytesRead, offset + bytesRead);
+    if (result.bytesRead === 0) break;
+    bytesRead += result.bytesRead;
+  }
+  return bytesRead === length ? buffer : buffer.subarray(0, bytesRead);
+}
+
 /**
  * Read the two facts the recycle decision needs from the tail of the Claude
  * session transcript: when the session last progressed, and how large its
@@ -417,19 +479,20 @@ export async function readClaudeSessionResumeFacts(
     const info = await stat(ref.path);
     const readStart = Math.max(0, info.size - TRANSCRIPT_TAIL_BYTES);
     const toRead = info.size - readStart;
-    const buffer = Buffer.alloc(toRead);
     const fd = await open(ref.path, "r");
+    let buffer: Buffer;
+    let headLines: string[] | null = null;
     try {
-      let bytesRead = 0;
-      while (bytesRead < toRead) {
-        const result = await fd.read(buffer, bytesRead, toRead - bytesRead, readStart + bytesRead);
-        if (result.bytesRead === 0) break;
-        bytesRead += result.bytesRead;
+      buffer = await readRange(fd, readStart, toRead);
+      if (readStart > 0) {
+        const headBuf = await readRange(fd, 0, Math.min(info.size, TRANSCRIPT_HEAD_BYTES));
+        headLines = headBuf.toString("utf8").split("\n");
       }
     } finally {
       await fd.close();
     }
     const lines = buffer.toString("utf8").split("\n");
+    const sessionStartedAtMs = headLines ? firstTimestampInLines(headLines) : firstTimestampInLines(lines);
     // A mid-file window starts inside a record; drop the leading fragment.
     if (readStart > 0) lines.shift();
 
@@ -438,6 +501,7 @@ export async function readClaudeSessionResumeFacts(
     // The last request that wrote cache sets the lifetime (a read refreshes
     // the blocks it hits, at the tier they were written with).
     let cacheTier: CacheTier | null = null;
+    let tailCompactions = 0;
     for (const line of lines) {
       if (!line) continue;
       let record: Record<string, unknown>;
@@ -451,6 +515,9 @@ export async function readClaudeSessionResumeFacts(
         const parsed = Date.parse(record.timestamp);
         if (Number.isFinite(parsed)) lastActivityAtMs = Math.max(lastActivityAtMs ?? 0, parsed);
       }
+      if (record.type === "system" && record.subtype === "compact_boundary") {
+        tailCompactions += 1;
+      }
       if (record.type === "assistant") {
         const message = record.message;
         if (message && typeof message === "object" && !Array.isArray(message)) {
@@ -462,7 +529,14 @@ export async function readClaudeSessionResumeFacts(
         }
       }
     }
-    return { transcriptPath: ref.path, lastActivityAtMs, lastContextTokens, cacheTier };
+    return {
+      transcriptPath: ref.path,
+      lastActivityAtMs,
+      lastContextTokens,
+      cacheTier,
+      ...(sessionStartedAtMs !== null ? { sessionStartedAtMs } : {}),
+      ...(tailCompactions > 0 ? { compactionCount: tailCompactions } : {}),
+    };
   } catch {
     return { transcriptPath: ref.path, lastActivityAtMs: null, lastContextTokens: null };
   }
@@ -496,22 +570,35 @@ export function runtimeProfileControlBlocksRecycle(
 }
 
 /**
+ * Prefixes of automated daemon/server wake prompts carried in the `resumePrompt`
+ * slot (matched case-insensitively). Neither legacy `[Raft Inbox notice:`, RFC 081
+ * `[Raft inbox notice:`, nor the server's catchup-unavailable fallback represents
+ * an explicit caller/human instruction to keep the prior runtime context.
+ */
+const AUTOMATED_RESUME_PROMPT_PREFIXES = [
+  "[raft inbox notice:",
+  "messages that arrived while you were away could not be checked:",
+] as const;
+
+/**
  * Returns true only for an explicit caller/human resume prompt.
- * Automated scheduled app-inbox wake notices (`[Raft Inbox notice: ...]`) use
- * the same `resumePrompt` slot to wake idle agents, so they must not veto a
- * pending warm or cold session recycle (the notice is still delivered in the
- * recycled session's first input).
+ * Automated scheduled app-inbox wake notices (`[Raft inbox notice: ...]` /
+ * `[Raft Inbox notice: ...]`) and server catchup-unavailable fallbacks use the
+ * same `resumePrompt` slot to wake idle agents, so they must not veto a pending
+ * warm or cold session recycle (the notice is still delivered in the recycled
+ * session's first input).
  */
 export function isExplicitHumanResumePrompt(resumePrompt: string | undefined | null): boolean {
   if (!resumePrompt) return false;
-  const trimmed = resumePrompt.trim();
-  if (!trimmed) return false;
-  return !trimmed.startsWith("[Raft Inbox notice:");
+  const normalized = resumePrompt.trim().toLowerCase();
+  if (!normalized) return false;
+  return !AUTOMATED_RESUME_PROMPT_PREFIXES.some((prefix) => normalized.startsWith(prefix));
 }
 
 /**
- * Read the last activity timestamp and context token size from the tail of a
- * Codex rollout `.jsonl` transcript (`event_msg` `token_count` records).
+ * Read the last activity timestamp, session start timestamp, compaction count,
+ * and context token size from a Codex rollout `.jsonl` transcript
+ * (`event_msg` `token_count` / `context_compacted` records).
  */
 export async function readCodexSessionResumeFacts(
   sessionId: string,
@@ -525,23 +612,25 @@ export async function readCodexSessionResumeFacts(
     const info = await stat(ref.path);
     const readStart = Math.max(0, info.size - TRANSCRIPT_TAIL_BYTES);
     const toRead = info.size - readStart;
-    const buffer = Buffer.alloc(toRead);
     const fd = await open(ref.path, "r");
+    let buffer: Buffer;
+    let headLines: string[] | null = null;
     try {
-      let bytesRead = 0;
-      while (bytesRead < toRead) {
-        const result = await fd.read(buffer, bytesRead, toRead - bytesRead, readStart + bytesRead);
-        if (result.bytesRead === 0) break;
-        bytesRead += result.bytesRead;
+      buffer = await readRange(fd, readStart, toRead);
+      if (readStart > 0) {
+        const headBuf = await readRange(fd, 0, Math.min(info.size, TRANSCRIPT_HEAD_BYTES));
+        headLines = headBuf.toString("utf8").split("\n");
       }
     } finally {
       await fd.close();
     }
     const lines = buffer.toString("utf8").split("\n");
+    const sessionStartedAtMs = headLines ? firstTimestampInLines(headLines) : firstTimestampInLines(lines);
     if (readStart > 0) lines.shift();
 
     let lastActivityAtMs: number | null = null;
     let lastContextTokens: number | null = null;
+    let tailCompactions = 0;
     for (const line of lines) {
       if (!line) continue;
       let record: Record<string, unknown>;
@@ -555,8 +644,14 @@ export async function readCodexSessionResumeFacts(
         const parsed = Date.parse(record.timestamp);
         if (Number.isFinite(parsed)) lastActivityAtMs = Math.max(lastActivityAtMs ?? 0, parsed);
       }
+      if (record.type === "compacted") {
+        tailCompactions += 1;
+      }
       if (record.type === "event_msg") {
         const payload = record.payload as Record<string, unknown> | undefined;
+        if (payload?.type === "context_compacted") {
+          tailCompactions += 1;
+        }
         if (payload && payload.type === "token_count") {
           const tokenInfo = payload.info as Record<string, unknown> | undefined;
           const lastUsage = tokenInfo?.last_token_usage as Record<string, unknown> | undefined;
@@ -567,7 +662,14 @@ export async function readCodexSessionResumeFacts(
         }
       }
     }
-    return { transcriptPath: ref.path, lastActivityAtMs, lastContextTokens, cacheTier: null };
+    return {
+      transcriptPath: ref.path,
+      lastActivityAtMs,
+      lastContextTokens,
+      cacheTier: null,
+      ...(sessionStartedAtMs !== null ? { sessionStartedAtMs } : {}),
+      ...(tailCompactions > 0 ? { compactionCount: tailCompactions } : {}),
+    };
   } catch {
     return { transcriptPath: null, lastActivityAtMs: null, lastContextTokens: null };
   }
@@ -591,11 +693,31 @@ export function runtimeSessionTranscriptReadable(runtime: string): boolean {
   return runtime === "claude";
 }
 
+function sessionCompactionLimitHit(config: Pick<WakeRecycleConfig, "maxCompactions">, facts: Pick<SessionResumeFacts, "compactionCount">): boolean {
+  return typeof config.maxCompactions === "number"
+    && config.maxCompactions > 0
+    && typeof facts.compactionCount === "number"
+    && facts.compactionCount >= config.maxCompactions;
+}
+
+function sessionAgeLimitHit(
+  config: Pick<WakeRecycleConfig, "maxSessionAgeMs">,
+  facts: Pick<SessionResumeFacts, "sessionStartedAtMs">,
+  nowMs: number,
+): boolean {
+  return typeof config.maxSessionAgeMs === "number"
+    && config.maxSessionAgeMs > 0
+    && typeof facts.sessionStartedAtMs === "number"
+    && Number.isFinite(facts.sessionStartedAtMs)
+    && nowMs - facts.sessionStartedAtMs >= config.maxSessionAgeMs;
+}
+
 /**
  * Pure decision core. Every gate that fails resolves to a plain resume with a
  * reason string; the transcript-derived facts must POSITIVELY establish both
- * "cache is certainly cold" and "context is large" before a session is
- * recycled. Unknown facts always mean resume.
+ * "cache is certainly cold" and "context is large" (or a configured lifespan
+ * cap such as max session age / max compactions) before a session is recycled.
+ * Unknown facts always mean resume.
  */
 export function decideWakeRecycle(input: WakeRecycleDecisionInput): WakeRecyclePlan {
   const { config, facts } = input;
@@ -605,14 +727,14 @@ export function decideWakeRecycle(input: WakeRecycleDecisionInput): WakeRecycleP
   if (input.hasResumePrompt) return { action: "resume", reason: "explicit_resume_prompt" };
   if (input.hasRuntimeProfileControl) return { action: "resume", reason: "runtime_profile_control" };
   if (input.priorRecycleFailed) return { action: "resume", reason: "prior_recycle_start_failed" };
-  if (facts.lastActivityAtMs === null || facts.lastContextTokens === null) {
+  const compactionExceeded = sessionCompactionLimitHit(config, facts);
+  if (facts.lastActivityAtMs === null || (facts.lastContextTokens === null && !compactionExceeded)) {
     return { action: "resume", reason: "session_facts_unavailable" };
   }
   const idleMs = input.nowMs - facts.lastActivityAtMs;
   const thresholds = recycleThresholds(config, facts.cacheTier, idleMs);
   // Warm recycle (§6.5): this very session was stopped at a turn end for its
-  // size, so it starts fresh whatever the gap. The context was measured at
-  // that turn end; neither the idle gate nor the floor is asked again. Every
+  // size (or compaction/age cap), so it starts fresh whatever the gap. Every
   // exclusion above still holds, and so do unknown facts (no panel to build).
   if (input.warmEnabled === true && input.warmStop && input.warmStop.sessionId === input.sessionId) {
     return {
@@ -620,22 +742,52 @@ export function decideWakeRecycle(input: WakeRecycleDecisionInput): WakeRecycleP
       reason: "warm_recycle",
       priorSessionId: input.sessionId,
       idleMs,
-      priorContextTokens: facts.lastContextTokens,
+      priorContextTokens: facts.lastContextTokens ?? input.warmStop.contextTokens,
       thresholds,
       warm: { gapSinceStopMs: Math.max(0, input.nowMs - input.warmStop.stoppedAtMs), band: input.warmStop.band },
       briefing: buildWarmRecycleNotice(),
     };
   }
+  // Quality cap: once a session hits maxCompactions, retire it at the wake
+  // boundary even if compaction reset its current context size below the token floor.
+  if (compactionExceeded) {
+    const priorContextTokens = facts.lastContextTokens ?? 0;
+    return {
+      action: "recycle",
+      reason: "compaction_limit_exceeded",
+      priorSessionId: input.sessionId,
+      idleMs,
+      priorContextTokens,
+      thresholds,
+      briefing: idleMs <= thresholds.minColdGapMs
+        ? buildWarmRecycleNotice()
+        : buildRecycleBriefing({ idleMs, priorContextTokens }),
+    };
+  }
   if (idleMs <= thresholds.minColdGapMs) return { action: "resume", reason: "cache_possibly_warm", thresholds };
-  if (facts.lastContextTokens <= thresholds.minContextTokens) return { action: "resume", reason: "context_below_threshold", thresholds };
+  // Quality cap: after a cold gap, retire sessions past maxSessionAgeMs regardless
+  // of how small their current token count is (prevents multi-day low-token zombies).
+  if (sessionAgeLimitHit(config, facts, input.nowMs)) {
+    const priorContextTokens = facts.lastContextTokens ?? 0;
+    return {
+      action: "recycle",
+      reason: "session_age_exceeded",
+      priorSessionId: input.sessionId,
+      idleMs,
+      priorContextTokens,
+      thresholds,
+      briefing: buildRecycleBriefing({ idleMs, priorContextTokens }),
+    };
+  }
+  if ((facts.lastContextTokens ?? 0) <= thresholds.minContextTokens) return { action: "resume", reason: "context_below_threshold", thresholds };
   return {
     action: "recycle",
     reason: "cold_gap_large_context",
     priorSessionId: input.sessionId,
     idleMs,
-    priorContextTokens: facts.lastContextTokens,
+    priorContextTokens: facts.lastContextTokens!,
     thresholds,
-    briefing: buildRecycleBriefing({ idleMs, priorContextTokens: facts.lastContextTokens }),
+    briefing: buildRecycleBriefing({ idleMs, priorContextTokens: facts.lastContextTokens! }),
   };
 }
 
@@ -705,7 +857,11 @@ export function describeAppliedWakeRecycle(
     },
     logLine: plan.warm
       ? `Retiring runtime session ${plan.priorSessionId} at wake (warm recycle, ${plan.warm.gapSinceStopMs}ms since its warm stop, ${plan.priorContextTokens} context tokens); starting fresh with briefing`
-      : `Retiring runtime session ${plan.priorSessionId} at wake (cold recycle, idle ${Math.round(plan.idleMs / 60_000)}m, ~${Math.round(plan.priorContextTokens / 1000)}k context); starting fresh with briefing`,
+      : plan.reason === "compaction_limit_exceeded"
+        ? `Retiring runtime session ${plan.priorSessionId} at wake (compaction limit exceeded, idle ${Math.round(plan.idleMs / 60_000)}m, ~${Math.round(plan.priorContextTokens / 1000)}k context); starting fresh with briefing`
+        : plan.reason === "session_age_exceeded"
+          ? `Retiring runtime session ${plan.priorSessionId} at wake (session age exceeded, idle ${Math.round(plan.idleMs / 60_000)}m, ~${Math.round(plan.priorContextTokens / 1000)}k context); starting fresh with briefing`
+          : `Retiring runtime session ${plan.priorSessionId} at wake (cold recycle, idle ${Math.round(plan.idleMs / 60_000)}m, ~${Math.round(plan.priorContextTokens / 1000)}k context); starting fresh with briefing`,
   };
 }
 
@@ -870,13 +1026,19 @@ export function decideColdIdle(facts: SessionResumeFacts, input: {
   lastEventAtMs: number;
   nowMs: number;
 }): ColdIdleVerdict {
-  if (facts.lastActivityAtMs === null || facts.lastContextTokens === null) return { cold: false, reason: "session_facts_unavailable" };
+  const compactionExceeded = sessionCompactionLimitHit(input.config, facts);
+  if (facts.lastActivityAtMs === null || (facts.lastContextTokens === null && !compactionExceeded)) {
+    return { cold: false, reason: "session_facts_unavailable" };
+  }
   // The same gate and floor the at-wake recycle will use, so a stop is never answered by a resume.
   const idleMs = input.nowMs - Math.max(facts.lastActivityAtMs, input.lastEventAtMs);
   const thresholds = recycleThresholds(input.config, facts.cacheTier, idleMs);
   if (idleMs <= thresholds.minColdGapMs) return { cold: false, reason: "recent_activity" };
-  if (facts.lastContextTokens <= thresholds.minContextTokens) return { cold: false, reason: "context_below_threshold" };
-  return { cold: true, idleMs, priorContextTokens: facts.lastContextTokens, thresholds };
+  if (compactionExceeded || sessionAgeLimitHit(input.config, facts, input.nowMs)) {
+    return { cold: true, idleMs, priorContextTokens: facts.lastContextTokens ?? 0, thresholds };
+  }
+  if ((facts.lastContextTokens ?? 0) <= thresholds.minContextTokens) return { cold: false, reason: "context_below_threshold" };
+  return { cold: true, idleMs, priorContextTokens: facts.lastContextTokens!, thresholds };
 }
 
 /** Prepend the briefing to the ladder-selected wake prompt and mark the
@@ -898,17 +1060,37 @@ export interface PlanWakeSessionRecycleArgs {
   processEnv?: NodeJS.ProcessEnv;
   /** The OAR host's summary for this agent (its `SessionSummaryStore`); absent on the legacy host. */
   readSessionSummary?: () => SessionSummary | null;
+  /** Persisted O(1) lifecycle counters (`sessions.json`) for start time and cumulative compactions. */
+  readLifecycleStats?: () => { startedAtMs: number | null; compactionCount: number } | null;
   /** The warm-recycle stop the host remembers for this agent (`WarmRecycleMarks.takeStopped`); read only with `wake_recycle_warm` on. */
   warmStop?: WarmRecycleStop | null;
   /** #wg-ax:#3: a prior wake-recycle start from this session failed before readiness; skip recycling and resume it. */
   priorRecycleFailed?: boolean;
 }
 
+/** Merge persisted O(1) lifecycle stats (earliest start time, max compaction count) into resume facts. */
+export function mergeSessionLifecycleFacts(
+  facts: SessionResumeFacts,
+  stats: { startedAtMs: number | null; compactionCount: number } | null | undefined,
+): SessionResumeFacts {
+  if (!stats) return facts;
+  const startedAtMs = facts.sessionStartedAtMs != null && stats.startedAtMs != null
+    ? Math.min(facts.sessionStartedAtMs, stats.startedAtMs)
+    : (facts.sessionStartedAtMs ?? stats.startedAtMs ?? null);
+  const compactionCount = Math.max(facts.compactionCount ?? 0, stats.compactionCount);
+  return {
+    ...facts,
+    ...(startedAtMs !== null ? { sessionStartedAtMs: startedAtMs } : {}),
+    ...(compactionCount > 0 ? { compactionCount } : {}),
+  };
+}
+
 /** Async entry point for AgentProcessManager: resolve knobs, read transcript
  * facts, decide. Never throws — any failure is a plain resume. */
 export async function planWakeSessionRecycle(args: PlanWakeSessionRecycleArgs): Promise<WakeRecyclePlan> {
   const recycleConfig = resolveAgentWakeRecycleConfig(args.config, args.processEnv ?? process.env);
-  if (!recycleConfig.enabled || !args.config.sessionId || !WAKE_RECYCLE_ENABLED_RUNTIMES.has(args.config.runtime ?? "claude") || args.priorRecycleFailed) {
+  const runtime = args.config.runtime ?? "claude";
+  if (!recycleConfig.enabled || !args.config.sessionId || !WAKE_RECYCLE_ENABLED_RUNTIMES.has(runtime) || args.priorRecycleFailed) {
     return decideWakeRecycle({
       config: recycleConfig,
       runtime: args.config.runtime,
@@ -920,19 +1102,43 @@ export async function planWakeSessionRecycle(args: PlanWakeSessionRecycleArgs): 
       nowMs: args.nowMs ?? Date.now(),
     });
   }
-  let facts = await readRuntimeSessionResumeFacts(args.config.runtime ?? "claude", args.config.sessionId, args.homeDir);
-  // The summary is read only while `wake_recycle_oar` is on; its facts count
-  // only when OAR declared the context size for the installation that wrote
-  // it (`summary.contextUsage`, summarySuppliesResumeFacts).
-  if (facts.lastActivityAtMs === null && args.readSessionSummary && args.config.wakeRecycleOar === true) {
-    let summary: SessionSummary | null = null;
+  // For runtimes with a full panel-readable transcript (Claude), the transcript
+  // wins without touching the summary store. For OAR runtimes without a
+  // Claude-format transcript (e.g. Codex), prefer OAR SessionSummary while
+  // `wake_recycle_oar` is on so recycling keeps its summary-backed Constructed
+  // Panel, falling back to transcript tail facts only when the summary is absent.
+  let summary: SessionSummary | null = null;
+  let facts: SessionResumeFacts | null = null;
+  const transcriptPanelReadable = runtimeSessionTranscriptReadable(runtime);
+  if (transcriptPanelReadable) {
+    const transcriptFacts = await readRuntimeSessionResumeFacts(runtime, args.config.sessionId, args.homeDir);
+    if (transcriptFacts.lastActivityAtMs !== null) {
+      facts = transcriptFacts;
+    }
+  }
+  if (!facts && args.readSessionSummary && args.config.wakeRecycleOar === true) {
     try {
       summary = args.readSessionSummary();
     } catch (err) {
       logger.warn(`[WakeRecycle] session summary unreadable, resuming: ${err instanceof Error ? err.message : String(err)}`);
     }
-    if (summary && summarySuppliesResumeFacts(args.config, args.config.runtime ?? "claude", summary.contextUsage)) {
-      facts = sessionSummaryResumeFacts(summary, args.config.sessionId) ?? facts;
+    if (summary && summarySuppliesResumeFacts(args.config, runtime, summary.contextUsage)) {
+      facts = sessionSummaryResumeFacts(summary, args.config.sessionId);
+    }
+  }
+  if (!facts) {
+    facts = await readRuntimeSessionResumeFacts(runtime, args.config.sessionId, args.homeDir);
+    // Keep any readable OAR summary attached for non-Claude panel construction
+    // even when facts came from a Codex rollout JSONL fallback.
+    if (summary && summary.sessionId === args.config.sessionId && !facts.summary) {
+      facts = { ...facts, summary };
+    }
+  }
+  if (args.readLifecycleStats) {
+    try {
+      facts = mergeSessionLifecycleFacts(facts, args.readLifecycleStats());
+    } catch (err) {
+      logger.warn(`[WakeRecycle] session lifecycle stats unreadable: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   const plan = decideWakeRecycle({
@@ -949,7 +1155,7 @@ export async function planWakeSessionRecycle(args: PlanWakeSessionRecycleArgs): 
   if (plan.action === "resume") {
     // Enabled-but-resumed is the observable a canary needs: it says why the
     // recycle held its fire (warm cache, small context, missing facts, ...).
-    logger.info(`[WakeRecycle] agent session ${args.config.sessionId} resumed: ${plan.reason} (lastActivityAtMs=${facts.lastActivityAtMs}, lastContextTokens=${facts.lastContextTokens}, path=${facts.transcriptPath ?? "none"})`);
+    logger.info(`[WakeRecycle] agent session ${args.config.sessionId} resumed: ${plan.reason} (lastActivityAtMs=${facts.lastActivityAtMs}, lastContextTokens=${facts.lastContextTokens}, compactions=${facts.compactionCount ?? 0}, path=${facts.transcriptPath ?? "none"})`);
     return plan;
   }
   // Constructed briefing order: briefing chrome, then the durable memory
@@ -986,8 +1192,8 @@ export async function planWakeSessionRecycle(args: PlanWakeSessionRecycleArgs): 
   const recentMessagesMax = recentMessagesRaw?.trim() === "0" ? 0 : parsePositiveInteger(recentMessagesRaw);
   // §6.5: a warm stop cut work in progress, so its panel adds the agent's last
   // notes, its open todo list and a longer action tail; a cold one is unchanged.
-  const warm = plan.reason === "warm_recycle";
-  if (facts.transcriptPath && panelBudget > 0) {
+  const warm = plan.reason === "warm_recycle" || (plan.reason === "compaction_limit_exceeded" && plan.idleMs <= plan.thresholds.minColdGapMs);
+  if (facts.transcriptPath && runtimeSessionTranscriptReadable(runtime) && panelBudget > 0) {
     try {
       const panel = await buildConstructedPanel({
         transcriptPath: facts.transcriptPath,

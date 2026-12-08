@@ -499,3 +499,49 @@ test("§6.5: a crash or an explicit stop inside the quiet period ends the mark a
     assert.deepEqual(stops(ctx), []);
   });
 });
+
+test("RFC 081 lowercase '[Raft inbox notice:' reminder wake recycles a warm-stopped session instead of declining it", async () => {
+  await withManager(async (ctx) => {
+    const { driver, manager, dataDir, tick } = ctx;
+    await turnEndingWith(ctx, 600_000, 1_000_000);
+    assert.equal(stops(ctx).length, 1);
+    await tick();
+    vi.useRealTimers();
+    await writeWarmTranscript(dataDir, SESSION, 600_000);
+    const rfc081Notice = "[Raft inbox notice:\nInbox update: 1 message pending your read across all conversations\nreminder:b2378f25 · 1 fired, not acked]";
+    await manager.startAgent(AGENT, config(), undefined, undefined, rfc081Notice);
+    assert.equal(driver.spawnCalls[1]!.config.sessionId, null, "automated RFC 081 reminder notice must allow warm recycle");
+    assert.equal(named(ctx, "daemon.agent.wake_recycle").length, 1);
+    assert.equal((manager as any).warmRecycle.declined(AGENT, SESSION), false);
+  });
+});
+
+test("Option A compaction cap: once compactionCount reaches maxCompactions, warm recycle never yields to /compact", async () => {
+  await withManager(async (ctx) => {
+    const { driver, manager, emit, tick } = ctx;
+    const ap = await turnEndingWith(ctx, 200_000, 1_000_000, {
+      turnEndCompaction: true,
+      envVars: {
+        RAFT_WAKE_RECYCLE_WARM_MIN_CONTEXT_TOKENS: "150000",
+        RAFT_WAKE_RECYCLE_WARM_CEILING_TOKENS: "300000",
+        RAFT_TURN_END_COMPACTION_MIN_CONTEXT_TOKENS: "160000",
+        RAFT_WAKE_RECYCLE_MAX_COMPACTIONS: "2",
+      },
+    });
+    assert.equal(marks(ctx).length, 1);
+    // Simulate a delivery cancelling the quiet mark (which sets yieldNext = true)
+    // and two prior compactions having occurred in this session.
+    const internal = manager as any;
+    internal.startRuntimeTrace(AGENT, ap, "stdin-idle-delivery", [message("one more thing")]);
+    assert.equal(cancels(ctx).length, 1);
+    ap.turnEndCompaction.compactionCount = 2;
+    internal.commitApmIdleState(AGENT, ap, false);
+    // Even if compaction dropped context down to 20K, maxCompactions=2 forces a warm mark and skips /compact.
+    driver.parsedLines.set("usage-small", [usage(20_000, 1_000_000)]);
+    await emit(0, "usage-small", "turn-end");
+    assert.equal(marks(ctx).length, 2, "compaction cap overrides yieldToCompaction and marks for warm recycle");
+    assert.deepEqual(driver.encodedCalls.filter((text) => text === "/compact"), [], "must not run /compact after compaction cap");
+    await tick(2 * MIN_MS + 10);
+    assert.equal(stops(ctx).length, 1, "quiet warm stop fires and retires the over-compacted session");
+  });
+});

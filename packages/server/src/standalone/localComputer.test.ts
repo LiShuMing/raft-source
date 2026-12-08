@@ -8,7 +8,7 @@ import { vi } from "vitest";
 import { computers } from "../db/schema";
 import { createApiTest } from "../test/integration/apiTest";
 import { deleteMachine } from "../services/machineService";
-import { LocalComputerManager, localRunnerEnvironment } from "./localComputer";
+import { LocalComputerManager, STANDALONE_RUNNER_SESSION_DEFAULTS, localRunnerEnvironment } from "./localComputer";
 
 const test = createApiTest();
 
@@ -110,4 +110,14 @@ test("runner keeps native configuration locations and excludes server credential
   assert.equal(env.SLOCK_HOME, "/isolated-raft");
   assert.equal(env.SLOCK_DAEMON_TRACE_UPLOAD_DISABLED, "1");
   assert.equal(base.JWT_SECRET, "server-only");
+  for (const [key, value] of Object.entries(STANDALONE_RUNNER_SESSION_DEFAULTS)) {
+    assert.equal(env[key], value, `default standalone session hygiene knob ${key}`);
+  }
+  const overridden = localRunnerEnvironment("/isolated-raft", {
+    ...base,
+    RAFT_WAKE_RECYCLE_MAX_SESSION_AGE_MS: "0",
+    RAFT_WAKE_RECYCLE_WARM_MIN_CONTEXT_TOKENS: "200000",
+  });
+  assert.equal(overridden.RAFT_WAKE_RECYCLE_MAX_SESSION_AGE_MS, "0", "explicit operator opt-out wins");
+  assert.equal(overridden.RAFT_WAKE_RECYCLE_WARM_MIN_CONTEXT_TOKENS, "200000", "explicit operator override wins");
 });

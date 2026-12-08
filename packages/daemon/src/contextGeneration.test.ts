@@ -13,6 +13,7 @@ import {
   planSpawnContextGeneration,
   publishSpawnContextGeneration,
   readContextGeneration,
+  readSessionLifecycleStats,
   rememberSessionContext,
   writeContextGeneration,
   type ContextGenerationFs,
@@ -361,4 +362,23 @@ test("configPassiveAx turns the gate on only for an explicit true", () => {
   assert.equal(configPassiveAx({ passiveAx: false }), false);
   assert.equal(configPassiveAx({}), false, "a config from an older Server has no field");
   assert.equal(configPassiveAx({ passiveAx: "true" }), false);
+});
+
+test("rememberSessionContext preserves earliest startedAt and increments compactionCount", () => {
+  const { root, launch } = launchDirs();
+  try {
+    const dir = launch("launch-1");
+    const t0 = new Date("2026-12-01T00:00:00.000Z");
+    const t1 = new Date("2026-12-02T01:00:00.000Z");
+    const t2 = new Date("2026-12-02T02:00:00.000Z");
+    rememberSessionContext(dir, "sess-1", "ctx-1", { now: () => t0 });
+    assert.deepEqual(readSessionLifecycleStats(dir, "sess-1"), { startedAtMs: t0.getTime(), compactionCount: 0 });
+    rememberSessionContext(dir, "sess-1", "ctx-2", { now: () => t1 }, { incrementCompaction: true });
+    rememberSessionContext(dir, "sess-1", "ctx-3", { now: () => t2 }, { incrementCompaction: true });
+    assert.deepEqual(readSessionLifecycleStats(dir, "sess-1"), { startedAtMs: t0.getTime(), compactionCount: 2 });
+    rememberSessionContext(dir, "sess-1", null, { now: () => t2 });
+    assert.equal(readSessionLifecycleStats(dir, "sess-1"), null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

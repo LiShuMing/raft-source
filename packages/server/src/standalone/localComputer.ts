@@ -29,6 +29,26 @@ export class LocalComputerError extends Error {
   }
 }
 
+/**
+ * Quality-first bounded session lifecycle defaults for the standalone local
+ * runner (single source of truth across `start.sh`, `pnpm standalone`, and
+ * `standalone-ctl.mjs`). Every knob stays overridable via operator env or
+ * per-agent `envVars` (and can be disabled with `"0"`).
+ */
+export const STANDALONE_RUNNER_SESSION_DEFAULTS: Readonly<Record<string, string>> = {
+  RAFT_WAKE_RECYCLE_WARM_MIN_CONTEXT_TOKENS: "150000",
+  RAFT_WAKE_RECYCLE_WARM_CEILING_TOKENS: "300000",
+  RAFT_WAKE_RECYCLE_WARM_MIN_WINDOW_TOKENS: "128000",
+  RAFT_WAKE_RECYCLE_WARM_WINDOW_RATIO: "0.60",
+  RAFT_WAKE_RECYCLE_WARM_CEILING_RATIO: "0.80",
+  RAFT_TURN_END_COMPACTION_MIN_CONTEXT_TOKENS: "160000",
+  RAFT_TURN_END_COMPACTION_MIN_WINDOW_TOKENS: "128000",
+  RAFT_WAKE_RECYCLE_MIN_CONTEXT_TOKENS: "96000",
+  RAFT_WAKE_RECYCLE_MIN_COLD_GAP_MS: "1800000",
+  RAFT_WAKE_RECYCLE_MAX_SESSION_AGE_MS: "86400000",
+  RAFT_WAKE_RECYCLE_MAX_COMPACTIONS: "2",
+};
+
 /** Keep native HOME/configuration, but never give the runner the server's secrets. */
 export function localRunnerEnvironment(raftHome: string, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env = { ...base };
@@ -37,6 +57,9 @@ export function localRunnerEnvironment(raftHome: string, base: NodeJS.ProcessEnv
   }
   delete env.NODE_OPTIONS;
   delete env.SLOCK_DAEMON_API_KEY_FILE;
+  for (const [key, value] of Object.entries(STANDALONE_RUNNER_SESSION_DEFAULTS)) {
+    if (env[key] === undefined) env[key] = value;
+  }
   return {
     ...env,
     RAFT_HOME: raftHome,

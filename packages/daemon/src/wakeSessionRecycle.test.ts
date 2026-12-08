@@ -951,3 +951,101 @@ test("#wg-ax:#3: WakeRecycleFailureMemory TTL, noteYield dedup, decideWakeRecycl
   });
   assert.deepEqual(gate, { pass: false, reason: "prior_recycle_start_failed" });
 });
+
+test("isExplicitHumanResumePrompt excludes RFC 081 lowercase inbox notices and catchup-unavailable fallback", () => {
+  assert.equal(isExplicitHumanResumePrompt("[Raft Inbox notice:\nApp items pending: 1]"), false);
+  assert.equal(
+    isExplicitHumanResumePrompt("[Raft inbox notice:\nInbox update: 1 message pending your read across all conversations\nreminder:b2378f25]"),
+    false,
+  );
+  assert.equal(
+    isExplicitHumanResumePrompt("[Raft inbox notice: new since your last notice, in 1 target\nreminder:b2378f25]"),
+    false,
+  );
+  assert.equal(
+    isExplicitHumanResumePrompt("Messages that arrived while you were away could not be checked: the inbox source was unavailable when you started."),
+    false,
+  );
+  assert.equal(isExplicitHumanResumePrompt("continue where you were"), true);
+  assert.equal(isExplicitHumanResumePrompt("   "), false);
+});
+
+test("Codex OAR recycle prefers SessionSummary over rollout JSONL so Constructed Panel is preserved", async () => {
+  const home = mkdtempSync(path.join(os.tmpdir(), "wake-recycle-codex-oar-"));
+  const sessionId = "01a23675-4882-75a2-ba1f-ab008abf7dc8";
+  const codexDir = path.join(home, ".codex", "sessions", "2026", "12", "07");
+  mkdirSync(codexDir, { recursive: true });
+  const nowMs = Date.parse("2026-12-07T10:00:00.000Z");
+  const oldTs = new Date(nowMs - 3 * HOUR_MS).toISOString();
+  writeFileSync(
+    path.join(codexDir, `rollout-2026-12-07T07-00-00-${sessionId}.jsonl`),
+    `${JSON.stringify({ timestamp: oldTs, type: "event_msg", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 180_000 } } } })}\n`,
+  );
+
+  const summary = {
+    ...emptySessionSummary("codex", sessionId, nowMs - 26 * HOUR_MS),
+    lastActivityAt: oldTs,
+    context: { tokens: 180_000, window: 475_000, at: oldTs },
+    contextUsage: { tokens: true, contextWindow: true },
+    lastNote: { sessionId, at: oldTs, text: "Codex summary note survives recycle." },
+    messages: [{ sessionId, direction: "received" as const, at: "2026-12-07 07:00:00Z", target: "#ops", msgId: "11223344", raw: "[target=#ops msg=11223344 time=2026-12-07 07:00:00Z type=human] @alice: check status" }],
+  };
+  const config = { runtime: "codex", sessionId, envVars: null, wakeRecycleOar: true } as unknown as AgentConfig;
+  const plan = await planWakeSessionRecycle({
+    config,
+    hasResumePrompt: false,
+    nowMs,
+    homeDir: home,
+    processEnv: {},
+    readSessionSummary: () => summary,
+  });
+  assert.equal(plan.action, "recycle");
+  if (plan.action === "recycle") {
+    assert.equal(plan.briefingParts?.panel, true, "Codex OAR recycle must keep its summary-backed panel");
+    assert.match(String(plan.briefing), /Codex summary note survives recycle/);
+    assert.match(String(plan.briefing), /target=#ops msg=11223344/);
+  }
+});
+
+test("maxSessionAgeMs and maxCompactions bound low-token and repeatedly-compacted sessions", () => {
+  const nowMs = Date.parse("2026-12-07T12:00:00.000Z");
+  const config = resolveWakeRecycleConfig(null, {
+    RAFT_WAKE_RECYCLE_MIN_CONTEXT_TOKENS: "96000",
+    RAFT_WAKE_RECYCLE_MIN_COLD_GAP_MS: "1800000",
+    RAFT_WAKE_RECYCLE_MAX_SESSION_AGE_MS: "86400000",
+    RAFT_WAKE_RECYCLE_MAX_COMPACTIONS: "2",
+  });
+  assert.equal(config.maxSessionAgeMs, 86_400_000);
+  assert.equal(config.maxCompactions, 2);
+
+  // Low-token (69K) session aged > 24h after a 40m cold gap recycles via session_age_exceeded.
+  const agedFacts: SessionResumeFacts = {
+    transcriptPath: "/tmp/old.jsonl",
+    lastActivityAtMs: nowMs - 40 * 60_000,
+    lastContextTokens: 69_000,
+    sessionStartedAtMs: nowMs - 25 * HOUR_MS,
+  };
+  const agedPlan = decideWakeRecycle(decisionInput({ config, facts: agedFacts, nowMs }));
+  assert.equal(agedPlan.action, "recycle");
+  if (agedPlan.action === "recycle") assert.equal(agedPlan.reason, "session_age_exceeded");
+  assert.equal(decideColdIdle(agedFacts, { config, lastEventAtMs: agedFacts.lastActivityAtMs!, nowMs }).cold, true);
+
+  // Post-compaction session dropped to 20K (or null context) with 2 compactions recycles immediately.
+  const compactedFacts: SessionResumeFacts = {
+    transcriptPath: "/tmp/compacted.jsonl",
+    lastActivityAtMs: nowMs - 5 * 60_000,
+    lastContextTokens: 20_000,
+    compactionCount: 2,
+  };
+  const compactedPlan = decideWakeRecycle(decisionInput({ config, facts: compactedFacts, nowMs }));
+  assert.equal(compactedPlan.action, "recycle");
+  if (compactedPlan.action === "recycle") assert.equal(compactedPlan.reason, "compaction_limit_exceeded");
+
+  // Explicit "0" disables inherited standalone defaults per agent.
+  const optedOut = resolveWakeRecycleConfig(
+    { RAFT_WAKE_RECYCLE_MAX_SESSION_AGE_MS: "0", RAFT_WAKE_RECYCLE_MAX_COMPACTIONS: "0" },
+    { RAFT_WAKE_RECYCLE_MAX_SESSION_AGE_MS: "86400000", RAFT_WAKE_RECYCLE_MAX_COMPACTIONS: "2" },
+  );
+  assert.equal(optedOut.maxSessionAgeMs, undefined);
+  assert.equal(optedOut.maxCompactions, undefined);
+});

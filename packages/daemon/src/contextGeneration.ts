@@ -63,9 +63,23 @@ const DEFAULT_FS: ContextGenerationFs = { readFileSync, writeFileSync, renameSyn
 export const CONTEXT_SESSIONS_FILENAME = "sessions.json";
 export const MAX_REMEMBERED_SESSIONS = 32;
 
+interface ContextSessionEntry {
+  contextId: string;
+  updatedAt: string;
+  /** First time this runtime session was recorded; optional for older tables. */
+  startedAt?: string;
+  /** Cumulative compactions recorded for this runtime session; optional for older tables. */
+  compactionCount?: number;
+}
+
 interface ContextSessionsTable {
   version: 1;
-  sessions: Record<string, { contextId: string; updatedAt: string }>;
+  sessions: Record<string, ContextSessionEntry>;
+}
+
+export interface SessionLifecycleStats {
+  startedAtMs: number | null;
+  compactionCount: number;
 }
 
 type ContextGenerationDeps = { fs?: ContextGenerationFs; now?: () => Date; newId?: () => string };
@@ -211,14 +225,26 @@ export function rememberSessionContext(
   sessionId: string,
   contextId: string | null,
   deps: ContextGenerationDeps = {},
+  options: { incrementCompaction?: boolean } = {},
 ): void {
   const fs = deps.fs ?? DEFAULT_FS;
   const file = sessionsFile(transportDir);
   const table: ContextSessionsTable = readSessions(transportDir, deps) ?? { version: 1, sessions: {} };
   if (!contextId && !(sessionId in table.sessions)) return;
+  const existing = table.sessions[sessionId];
   delete table.sessions[sessionId];
   if (contextId) {
-    table.sessions[sessionId] = { contextId, updatedAt: (deps.now?.() ?? new Date()).toISOString() };
+    const nowIso = (deps.now?.() ?? new Date()).toISOString();
+    const prevCompactions = typeof existing?.compactionCount === "number" && Number.isInteger(existing.compactionCount) && existing.compactionCount >= 0
+      ? existing.compactionCount
+      : 0;
+    const compactionCount = options.incrementCompaction ? prevCompactions + 1 : prevCompactions;
+    table.sessions[sessionId] = {
+      contextId,
+      updatedAt: nowIso,
+      startedAt: existing?.startedAt ?? nowIso,
+      ...(compactionCount > 0 ? { compactionCount } : {}),
+    };
     const entries = Object.entries(table.sessions);
     if (entries.length > MAX_REMEMBERED_SESSIONS) {
       // Insertion order is recency order: every update deletes then re-adds.
@@ -238,6 +264,27 @@ export function rememberSessionContext(
     }
     logger.warn(`[ContextGeneration] failed to update session table: ${String(error)}`);
   }
+}
+
+/**
+ * Read persisted start time and compaction count for `sessionId` from the
+ * agent's small `sessions.json` table (O(1) read, safe across daemon restarts).
+ */
+export function readSessionLifecycleStats(
+  transportDir: string,
+  sessionId: string,
+  deps: ContextGenerationDeps = {},
+): SessionLifecycleStats | null {
+  const entry = readSessions(transportDir, deps)?.sessions[sessionId];
+  if (!entry) return null;
+  const parsedStart = typeof entry.startedAt === "string" ? Date.parse(entry.startedAt) : Number.NaN;
+  const compactionCount = typeof entry.compactionCount === "number" && Number.isInteger(entry.compactionCount) && entry.compactionCount >= 0
+    ? entry.compactionCount
+    : 0;
+  return {
+    startedAtMs: Number.isFinite(parsedStart) ? parsedStart : null,
+    compactionCount,
+  };
 }
 
 function sessionsFile(transportDir: string): string {

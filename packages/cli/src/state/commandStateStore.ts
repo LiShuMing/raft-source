@@ -9,7 +9,7 @@
 
 import type { CommandStateStore } from "@botiverse/raft-shared/src/agentOps/seenPolicy/index";
 
-import { enabledContextSignal } from "../ax/passiveEngine";
+import { enabledContextSignal, readContextSignal } from "../ax/passiveEngine";
 import {
   bookExactSeqs,
   bookStreamEntries,
@@ -46,6 +46,12 @@ export interface SyncCommandStateStore extends CommandStateStore {
   incrementCounter(key: string): void;
 }
 
+function rawContextId(env: NodeJS.ProcessEnv): string | null {
+  const transportDir = env.SLOCK_CLI_TRANSPORT_DIR?.trim();
+  if (!transportDir) return null;
+  return readContextSignal(transportDir)?.contextId ?? null;
+}
+
 /**
  * The ledger store of `agentId`. `env` is read on every call (the context
  * signal and the state location), as the ledger functions always have; the
@@ -60,7 +66,7 @@ export function createCliCommandStateStore(agentId: string, env: NodeJS.ProcessE
     bookTargetAlias: (spelling, canonicalTarget) => bookTargetAlias(agentId, spelling, canonicalTarget, env),
     readStreamEntry: (target) => readStreamEntry(agentId, target, env),
     readAllStreamEntries: () => readAllStreamEntries(agentId, env),
-    bookStreamEntries: (entries, contextId) => bookStreamEntries(agentId, entries, env, contextId),
+    bookStreamEntries: (entries, contextId) => bookStreamEntries(agentId, entries, env, contextId, rawContextId(env) ?? contextId),
     readExactSeqsWithContext: (target) => readExactSeqsWithContext(agentId, target, env),
     bookExactSeqs: (entries, contextId) => bookExactSeqs(agentId, entries, env, contextId),
     readDraft: (target) => readDraftEntry(agentId, target, env),

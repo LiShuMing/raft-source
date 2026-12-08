@@ -80,6 +80,8 @@ export interface SessionSummary {
   version: typeof SESSION_SUMMARY_VERSION;
   runtime: string;
   sessionId: string;
+  /** When this session was first recorded by the OAR host; optional so older files stay valid. */
+  startedAt?: string | null;
   updatedAt: string;
   lastActivityAt: string | null;
   /** The last context size the runtime reported; null when it reported none (the fresh-session decision then resumes). */
@@ -134,11 +136,13 @@ function cut(text: string, max: number): string {
 }
 
 export function emptySessionSummary(runtime: string, sessionId: string, nowMs: number): SessionSummary {
+  const nowIso = iso(nowMs);
   return {
     version: SESSION_SUMMARY_VERSION,
     runtime,
     sessionId,
-    updatedAt: iso(nowMs),
+    startedAt: nowIso,
+    updatedAt: nowIso,
     lastActivityAt: null,
     context: null,
     cacheTier: null,
@@ -568,10 +572,12 @@ export function sessionSummaryFromJson(value: unknown): SessionSummary | null {
       items: value.todos.items.filter((item): item is PanelTodoItem => isRecord(item) && isString(item.text) && isString(item.status)).slice(0, MAX_TODO_ITEMS),
     }
     : null;
+  const startedAt = isString(value.startedAt) ? value.startedAt : undefined;
   return {
     version: SESSION_SUMMARY_VERSION,
     runtime: value.runtime,
     sessionId: value.sessionId,
+    ...(startedAt ? { startedAt } : {}),
     updatedAt: isString(value.updatedAt) ? value.updatedAt : new Date(0).toISOString(),
     lastActivityAt: isNullableString(value.lastActivityAt) ? value.lastActivityAt : null,
     context,

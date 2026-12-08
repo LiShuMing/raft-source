@@ -36,13 +36,15 @@ import {
   getConsumedExactSeqs,
   getMostRecentConsumedThreadForParent,
   getParentTargetForThread,
+  recordConsumedRead,
   recordConsumedSeqs,
   wasConsumedEvidenceWithheldForContext,
   type ConsumedThreadTarget,
 } from "./_consumedSeqState";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandContext, CommandRuntimeOptions } from "../../core/context";
-import { incrementMetaCounter } from "../../state/agentLedger";
+import { incrementMetaCounter, resolveThreadGuardMinReadOrder } from "../../state/agentLedger";
+import { readContextSignal } from "../../ax/passiveEngine";
 import { channelCardForSend, recordChannelCardShown } from "../../ax/channelCard";
 import { peerCardForSend, recordPeerCardShown } from "../../ax/peerCard";
 import { countRendered } from "../../ax/renderCounts";
@@ -518,9 +520,15 @@ export function detectThreadContextParentSend(
   target: string,
 ): ThreadTargetMismatch | null {
   if (getParentTargetForThread(target) !== null) return null;
+  const latestThread = getMostRecentConsumedThreadForParent(agentId, target);
+  if (!latestThread) return null;
+  const transportDir = process.env.SLOCK_CLI_TRANSPORT_DIR?.trim();
+  const contextId = transportDir ? readContextSignal(transportDir)?.contextId ?? null : null;
+  const minReadOrder = resolveThreadGuardMinReadOrder(agentId, contextId, process.env);
+  if (minReadOrder > 0 && latestThread.readOrder <= minReadOrder) return null;
   return detectThreadTargetMismatch(
     target,
-    getMostRecentConsumedThreadForParent(agentId, target),
+    latestThread,
     getConsumedReadOrder(agentId, target),
   );
 }
@@ -1612,6 +1620,17 @@ async function handleMessageSend(
     clearSavedDraftIfIdempotencyKeyMatches(agentContext.agentId, target, idempotencyKey);
   } catch {
     // Swallow: see above.
+  }
+  // Once the agent explicitly confirms a top-level send (`--send-draft` or
+  // `--target-confirmed`), advance the parent target's local readOrder without
+  // fabricating `seenUpToSeq` so subsequent top-level sends are not blocked
+  // repeatedly by the same earlier thread read ("confirm once").
+  if ((opts.sendDraft || opts.targetConfirmed) && getParentTargetForThread(target) === null) {
+    try {
+      recordConsumedRead(agentContext.agentId, target);
+    } catch {
+      // Best-effort: never fail a sent message receipt.
+    }
   }
   if (draftBeingResolved) {
     emitDraftResolved(traceScope, draftBeingResolved, opts.sendDraft ? "sent_unchanged" : "replaced_and_sent");

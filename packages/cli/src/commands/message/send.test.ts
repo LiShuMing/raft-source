@@ -2394,6 +2394,130 @@ test("thread-context parent send guard clears after an explicit empty parent rea
   );
 });
 
+test("thread-context parent send guard resets across daemon context generations even when passiveAx is false", () => {
+  const prevState = process.env.SLOCK_CLI_STATE_DIR;
+  const prevConsumed = process.env.SLOCK_CLI_CONSUMED_SEQ_STATE_DIR;
+  const prevTransport = process.env.SLOCK_CLI_TRANSPORT_DIR;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "slock-cli-consumed-thread-ctx-gen-"));
+  const stateDir = path.join(tmp, "state");
+  const transportDir = path.join(tmp, "transport");
+  fs.mkdirSync(transportDir, { recursive: true, mode: 0o700 });
+  const writeContext = (contextId: string) => {
+    fs.writeFileSync(
+      path.join(transportDir, "context-generation"),
+      JSON.stringify({ contextId, reason: "spawn", compactionReported: true, runtime: "claude", writtenAt: "t", passiveAx: false }),
+      { mode: 0o600 },
+    );
+  };
+  try {
+    process.env.SLOCK_CLI_STATE_DIR = stateDir;
+    process.env.SLOCK_CLI_CONSUMED_SEQ_STATE_DIR = stateDir;
+    process.env.SLOCK_CLI_TRANSPORT_DIR = transportDir;
+
+    writeContext("ctx-old");
+    recordConsumedSeqs("agent-send-attest", { "#quiet:thread-old": 200 });
+    assert.deepEqual(
+      detectThreadContextParentSend("agent-send-attest", "#quiet"),
+      { parentTarget: "#quiet", threadTarget: "#quiet:thread-old", threadSeq: 200 },
+      "within the same context generation (resume), thread read guard still fires",
+    );
+
+    writeContext("ctx-recycled");
+    assert.equal(
+      detectThreadContextParentSend("agent-send-attest", "#quiet"),
+      null,
+      "a freshly recycled session context ignores stale thread reads from prior contexts",
+    );
+    assert.equal(
+      getConsumedSeq("agent-send-attest", "#quiet:thread-old"),
+      200,
+      "passiveAx=false seenUpToSeq behavior remains unchanged",
+    );
+
+    recordConsumedSeqs("agent-send-attest", { "#quiet:thread-new": 120 });
+    assert.deepEqual(
+      detectThreadContextParentSend("agent-send-attest", "#quiet"),
+      { parentTarget: "#quiet", threadTarget: "#quiet:thread-new", threadSeq: 120 },
+      "a thread read inside the new context generation is actively guarded",
+    );
+  } finally {
+    if (prevState === undefined) delete process.env.SLOCK_CLI_STATE_DIR;
+    else process.env.SLOCK_CLI_STATE_DIR = prevState;
+    if (prevConsumed === undefined) delete process.env.SLOCK_CLI_CONSUMED_SEQ_STATE_DIR;
+    else process.env.SLOCK_CLI_CONSUMED_SEQ_STATE_DIR = prevConsumed;
+    if (prevTransport === undefined) delete process.env.SLOCK_CLI_TRANSPORT_DIR;
+    else process.env.SLOCK_CLI_TRANSPORT_DIR = prevTransport;
+  }
+});
+
+test("thread-context parent send confirm-once via --send-draft clears subsequent top-level sends without fabricating seenUpToSeq", async () => {
+  const prevState = process.env.SLOCK_CLI_STATE_DIR;
+  const prevConsumed = process.env.SLOCK_CLI_CONSUMED_SEQ_STATE_DIR;
+  const prevDraft = process.env.SLOCK_CLI_DRAFT_STATE_DIR;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "slock-cli-consumed-thread-confirm-once-"));
+  try {
+    process.env.SLOCK_CLI_STATE_DIR = tmp;
+    process.env.SLOCK_CLI_CONSUMED_SEQ_STATE_DIR = tmp;
+    process.env.SLOCK_CLI_DRAFT_STATE_DIR = tmp;
+    recordConsumedSeqs("agent-send-attest", { "#quiet:abcd1234": 105 });
+
+    const first = sendHarness(Readable.from(["first top-level\n"]));
+    await assert.rejects(
+      async () => messageSendCommand.handler(first.ctx, [], { target: "#quiet" }),
+      (err: unknown) => err instanceof CliError && err.code === "THREAD_CONTEXT_TARGET_CONFIRMATION_REQUIRED",
+    );
+
+    const confirm = sendHarness(Readable.from([]));
+    await messageSendCommand.handler(confirm.ctx, [], { target: "#quiet", sendDraft: true });
+    assert.equal(confirm.bodies.length, 1);
+    assert.equal(confirm.bodies[0]!.content, "first top-level\n");
+    assert.equal(getConsumedSeq("agent-send-attest", "#quiet"), undefined, "confirming must not fabricate seenUpToSeq");
+
+    const followup = sendHarness(Readable.from(["second top-level\n"]));
+    await messageSendCommand.handler(followup.ctx, [], { target: "#quiet" });
+    assert.equal(followup.bodies.length, 1, "confirm-once advances parent local context so follow-up top-level send passes");
+    assert.equal(followup.bodies[0]!.content, "second top-level\n");
+    assert.equal("seenUpToSeq" in followup.bodies[0]!, false);
+  } finally {
+    if (prevState === undefined) delete process.env.SLOCK_CLI_STATE_DIR;
+    else process.env.SLOCK_CLI_STATE_DIR = prevState;
+    if (prevConsumed === undefined) delete process.env.SLOCK_CLI_CONSUMED_SEQ_STATE_DIR;
+    else process.env.SLOCK_CLI_CONSUMED_SEQ_STATE_DIR = prevConsumed;
+    if (prevDraft === undefined) delete process.env.SLOCK_CLI_DRAFT_STATE_DIR;
+    else process.env.SLOCK_CLI_DRAFT_STATE_DIR = prevDraft;
+  }
+});
+
+test("thread-context parent send confirm-once via --target-confirmed clears subsequent top-level sends", async () => {
+  const prevState = process.env.SLOCK_CLI_STATE_DIR;
+  const prevConsumed = process.env.SLOCK_CLI_CONSUMED_SEQ_STATE_DIR;
+  const prevDraft = process.env.SLOCK_CLI_DRAFT_STATE_DIR;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "slock-cli-consumed-thread-confirm-flag-"));
+  try {
+    process.env.SLOCK_CLI_STATE_DIR = tmp;
+    process.env.SLOCK_CLI_CONSUMED_SEQ_STATE_DIR = tmp;
+    process.env.SLOCK_CLI_DRAFT_STATE_DIR = tmp;
+    recordConsumedSeqs("agent-send-attest", { "#quiet:abcd1234": 105 });
+
+    const confirm = sendHarness(Readable.from(["first top-level\n"]));
+    await messageSendCommand.handler(confirm.ctx, [], { target: "#quiet", targetConfirmed: true });
+    assert.equal(confirm.bodies.length, 1);
+    assert.equal(getConsumedSeq("agent-send-attest", "#quiet"), undefined);
+
+    const followup = sendHarness(Readable.from(["second top-level\n"]));
+    await messageSendCommand.handler(followup.ctx, [], { target: "#quiet" });
+    assert.equal(followup.bodies.length, 1);
+    assert.equal(followup.bodies[0]!.content, "second top-level\n");
+  } finally {
+    if (prevState === undefined) delete process.env.SLOCK_CLI_STATE_DIR;
+    else process.env.SLOCK_CLI_STATE_DIR = prevState;
+    if (prevConsumed === undefined) delete process.env.SLOCK_CLI_CONSUMED_SEQ_STATE_DIR;
+    else process.env.SLOCK_CLI_CONSUMED_SEQ_STATE_DIR = prevConsumed;
+    if (prevDraft === undefined) delete process.env.SLOCK_CLI_DRAFT_STATE_DIR;
+    else process.env.SLOCK_CLI_DRAFT_STATE_DIR = prevDraft;
+  }
+});
+
 test("thread-context parent send message states the intentional top-level escape", () => {
   assert.equal(
     formatThreadContextParentSendMessage("#quiet", { target: "#quiet:abcd1234", seq: 105 }),

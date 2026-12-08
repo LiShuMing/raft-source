@@ -81,7 +81,7 @@ test("panel re-reads live files (labeled current) and marks failures in the acti
   // OBJECT section must carry the re-read content, not the stale write.
   const objectsSection = panel!.split("<recent-actions")[0]!;
   assert.doesNotMatch(objectsSection.split("<objects-in-play>")[1] ?? "", /OLD-CONTENT/);
-  assert.match(panel!, /current — re-read just now/);
+  assert.match(panel!, /current disk snapshot — call Read tool before Edit/);
   assert.match(panel!, /<recent-actions span="\d+ of \d+" order="oldest first">/);
 });
 
@@ -391,7 +391,7 @@ test("task #3: the panel from an OAR session summary has the transcript build's 
   assert.match(text, /you sent: confirmed/);
   assert.match(text, /<last-note written="2026-11-03 09:29:00Z" note="your own text at the end of a turn; delivered to no one">\n.*Waiting on Otter's format; next I build the briefing\.\n<\/last-note>/);
   assert.ok(text.indexOf("<last-note") > text.indexOf("</recent-messages>"), "the note follows the messages");
-  assert.match(text, /<object name="notes\/plan.md" touched="2x" freshness="current — re-read just now">\n.*# Plan/);
+  assert.match(text, /<object name="notes\/plan.md" touched="2x" freshness="current disk snapshot — call Read tool before Edit">\n.*# Plan/);
   assert.match(text, /<object name="\/elsewhere\/old.md" touched="1x" last-observed="2026-11-03T05:00:00.000Z"\/>/, "out of play: a pointer, never read");
   assert.match(text, /<recent-actions span="2 of 2" order="oldest first">/);
   assert.match(text, /s1     ! 2026-11-03 09:26:00Z shell\(command=pnpm test src\/x.test.ts\) → exit code 1/);
@@ -664,7 +664,7 @@ function maxedWarmInput(budgetTokens: number): ConstructedPanelInput {
 test("§6.5 budget: a warm panel with every section at its largest stays within the budget and keeps objects in play", () => {
   const panel = String(formatConstructedPanel(maxedWarmInput(8_000)));
   assert.ok(panelTokens(panel) <= 8_000, `${panelTokens(panel)} tokens`);
-  assert.match(panel, /<object name="\/ws\/file-0.md" touched="3x" freshness="current — re-read just now">/, "objects keep their floor");
+  assert.match(panel, /<object name="\/ws\/file-0.md" touched="3x" freshness="current disk snapshot — call Read tool before Edit">/, "objects keep their floor");
   assert.match(panel, /<last-notes /);
   assert.match(panel, /<recent-actions span="30 of 200"/);
   assert.match(panel, /<recent-messages /);
@@ -673,7 +673,7 @@ test("§6.5 budget: a warm panel with every section at its largest stays within 
 test("§6.5 budget: under a small budget the warm sections give way in order and the whole still fits", () => {
   const panel = String(formatConstructedPanel(maxedWarmInput(1_500)));
   assert.ok(panelTokens(panel) <= 1_500, `${panelTokens(panel)} tokens`);
-  assert.match(panel, /<object name="\/ws\/file-0.md" touched="3x" freshness="current — re-read just now">/, "objects keep their floor");
+  assert.match(panel, /<object name="\/ws\/file-0.md" touched="3x" freshness="current disk snapshot — call Read tool before Edit">/, "objects keep their floor");
   // Todos, notes and the oldest messages went first; the action tail kept the cold length.
   assert.doesNotMatch(panel, /<open-todos|<last-notes|<recent-messages/);
   assert.match(panel, /<recent-actions span="12 of 200"/);

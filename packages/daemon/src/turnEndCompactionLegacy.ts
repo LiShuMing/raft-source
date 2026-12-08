@@ -42,10 +42,23 @@ export interface LegacyTurnEndCompactionState {
    * run again. Consumed by that edge; any other input clears it.
    */
   skipNextIdleHooks: boolean;
+  /** Session start timestamp (hydrated from sessions.json or process spawn). */
+  sessionStartedAtMs: number | null;
+  /** Cumulative compactions observed in this session (hydrated from sessions.json + live events). */
+  compactionCount: number;
 }
 
 export function createLegacyTurnEndCompactionState(): LegacyTurnEndCompactionState {
-  return { arming: new TurnEndCompactionArming(), facts: { contextTokens: null, windowTokens: null }, inFlight: null, lastSkipKey: null, attempting: false, skipNextIdleHooks: false };
+  return {
+    arming: new TurnEndCompactionArming(),
+    facts: { contextTokens: null, windowTokens: null },
+    inFlight: null,
+    lastSkipKey: null,
+    attempting: false,
+    skipNextIdleHooks: false,
+    sessionStartedAtMs: null,
+    compactionCount: 0,
+  };
 }
 
 function positive(value: unknown): number | null {

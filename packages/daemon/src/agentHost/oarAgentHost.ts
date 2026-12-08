@@ -114,7 +114,7 @@ import { appInboxTurnTriggerAttrs, messageTurnTriggerAttrs } from "../turnTrigge
 import { runtimeTelemetryVersionAttrs, sanitizeRuntimeTelemetryPayloadAttrs } from "../runtimeTelemetrySanitization";
 import { spawnCliTransportDir } from "../drivers/cliTransport";
 import { AGENT_STOP_KILL_CONFIRM_MS, AGENT_STOP_KILL_GRACE_MS, agentStopTraceAttrs, type AgentStopReason } from "../drivers/processStop";
-import { bindContextGenerationToSession, configPassiveAx, planSpawnContextGeneration, rememberSessionContext, writeContextGeneration } from "../contextGeneration";
+import { bindContextGenerationToSession, configPassiveAx, planSpawnContextGeneration, readSessionLifecycleStats, rememberSessionContext, writeContextGeneration } from "../contextGeneration";
 import { cleanupLaunchProxies, cleanupLaunchProxiesForLaunch } from "../launchProxyCleanup";
 import { logger } from "../logger";
 import { cursorSdkAvailable, loadOarObserve, loadOarRuntime, loadOarSessionRuntime, oarInstalledSessionCapabilities, piRpcAvailable, type OarObserve } from "../oarLoader";
@@ -214,8 +214,8 @@ import { reportedStickyFailureReason, type SessionResetCause } from "../stickyFa
 import { TURN_END_COMPACTION_EVENT, TurnEndCompactionArming, turnEndCompactionAllowed, turnEndCompactionLogLine, decideTurnEndCompaction, resolveTurnEndCompactionConfig, turnEndCompactionTraceAttrs, type TurnEndContextFacts } from "../turnEndCompaction";
 import { InterruptedTurnStore } from "../interruptedTurnStore";
 import { collectClaudeWorkingState, maskSecrets, todosFromItems } from "../wakeBriefingPanel";
-import { COLD_IDLE_RUNTIME_VERSION_FLOORS, COLD_IDLE_SWEEP_MS, IDLE_PROCESS_STOP_RUNTIMES, idleProcessStopMs, WakeRecycleFailureMemory, applyFreshConstructedInit, applyInterruptedTurnNote, applyWakeRecycleBriefing, buildFreshConstructedInit, coldIdleGate, decideColdIdle, describeAppliedWakeRecycle, describeRecycledWakeLogLine, isExplicitHumanResumePrompt, readRuntimeSessionResumeFacts, recycleThresholdTraceAttrs, planWakeSessionRecycle, resolveWakeRecycleConfig, runtimeVersionAllowsColdIdle, sessionSummaryResumeFacts, summarySuppliesResumeFacts, wakeRecycleKindTraceAttrs } from "../wakeSessionRecycle";
-import { WARM_RECYCLE_CANCELLED_EVENT, WARM_RECYCLE_MARKED_EVENT, WARM_RECYCLE_STOPPED_EVENT, WarmRecycleMarks, decideWarmRecycleMark, describeWarmRecycleCancelled, describeWarmRecycleMarked, describeWarmRecycleStopped, resolveWarmRecycleConfig, warmRecycleCoversRuntime, warmRecycleSenderKind, type WarmRecycleCancelReason, type WarmRecycleConfig, type WarmRecycleMark, type WarmRecycleSenderKind, type WarmRecycleTimers } from "../wakeRecycleWarm";
+import { COLD_IDLE_RUNTIME_VERSION_FLOORS, COLD_IDLE_SWEEP_MS, IDLE_PROCESS_STOP_RUNTIMES, idleProcessStopMs, WakeRecycleFailureMemory, applyFreshConstructedInit, applyInterruptedTurnNote, applyWakeRecycleBriefing, buildFreshConstructedInit, coldIdleGate, decideColdIdle, describeAppliedWakeRecycle, describeRecycledWakeLogLine, isExplicitHumanResumePrompt, mergeSessionLifecycleFacts, readRuntimeSessionResumeFacts, recycleThresholdTraceAttrs, planWakeSessionRecycle, resolveWakeRecycleConfig, runtimeVersionAllowsColdIdle, sessionSummaryResumeFacts, summarySuppliesResumeFacts, wakeRecycleKindTraceAttrs } from "../wakeSessionRecycle";
+import { WARM_RECYCLE_CANCELLED_EVENT, WARM_RECYCLE_MARKED_EVENT, WARM_RECYCLE_STOPPED_EVENT, WarmRecycleMarks, decideWarmRecycleMark, describeWarmRecycleCancelled, describeWarmRecycleMarked, describeWarmRecycleStopped, resolveWarmRecycleConfig, warmRecycleCoversRuntime, warmRecycleDeclineTtlMs, warmRecycleSenderKind, type WarmRecycleCancelReason, type WarmRecycleConfig, type WarmRecycleMark, type WarmRecycleSenderKind, type WarmRecycleTimers } from "../wakeRecycleWarm";
 import type { AgentDeliveryContext, AgentIdleNoticeDelivery, AgentIdleNoticeFacts, AgentStartRequest, AgentTurnInterruptReport, HostedAgentSession } from "./agentLifecycleHost";
 import { OarActivityProjector, type OarToolClassifier } from "./oarActivity";
 import { OarTurnTrace, isOarModelWork, oarTraceCounterKinds, refusalEventAttrs, refusalTraceAttrs, type OarTurnStart } from "./oarTurnTrace";
@@ -1486,7 +1486,7 @@ export class OarAgentHost {
   constructor(private readonly deps: OarAgentHostDeps) {
     this.readCredentialAccount = deps.credentialAccountReader ?? createCredentialAccountReader(ambientProcessEnv);
     this.now = deps.now ?? Date.now;
-    this.warmRecycle = new WarmRecycleMarks(deps.warmRecycleTimers);
+    this.warmRecycle = new WarmRecycleMarks(deps.warmRecycleTimers, () => this.now());
     this.wakeRecycleFailures = deps.wakeRecycleFailures ?? new WakeRecycleFailureMemory(() => this.now());
     this.providerLimits = deps.providerLimits ?? new ProviderLimitLedger();
     this.sessionSpecs = deps.sessionSpecs ?? new SessionSpecMemory();
@@ -2350,6 +2350,12 @@ export class OarAgentHost {
         // OAR declared the context size for the installation that wrote it
         // (summarySuppliesResumeFacts).
         readSessionSummary: () => this.sessionSummaries.read(agentId),
+        readLifecycleStats: () => (runtimeConfig.sessionId
+          ? readSessionLifecycleStats(
+            spawnCliTransportDir({ slockHome: this.deps.slockHome, agentId, launchId: request.launchId }),
+            runtimeConfig.sessionId,
+          )
+          : null),
         warmStop,
         priorRecycleFailed: this.wakeRecycleFailures.hasFailed(agentId, runtimeConfig.sessionId),
       });
@@ -2369,10 +2375,11 @@ export class OarAgentHost {
     }
 
     const driver = agent.driver;
-    // A warm stop this start resumed anyway (a resume prompt, a runtime-profile
-    // control, unknown facts): marking that session again would stop it after
-    // every turn end only for the next start to resume it again.
-    if (warmStop && wakeRecycle.action === "resume") this.warmRecycle.decline(agentId, warmStop.sessionId);
+    // A warm stop this start resumed anyway: transient caller/profile vetoes
+    // suppress re-marking for a bounded TTL; structural vetoes stay sticky.
+    if (warmStop && wakeRecycle.action === "resume") {
+      this.warmRecycle.decline(agentId, warmStop.sessionId, { ttlMs: warmRecycleDeclineTtlMs(wakeRecycle.reason) });
+    }
     if (wakeRecycle.action === "resume") {
       this.deps.recordEvent("daemon.agent.wake_recycle_skipped", {
         agentId,
@@ -3162,7 +3169,7 @@ export class OarAgentHost {
       // get the pre-compaction id (a failed write forgets the session instead).
       if (agent.contextGeneration) {
         const contextId = writeContextGeneration(agent.contextGeneration.transportDir, { reason: "compaction", runtime: agent.runtimeId, compaction: agent.driver.session.compaction, passiveAx: agent.contextGeneration.passiveAx });
-        rememberSessionContext(agent.contextGeneration.transportDir, session.id, contextId);
+        rememberSessionContext(agent.contextGeneration.transportDir, session.id, contextId, {}, { incrementCompaction: true });
       }
     }
     if (event.kind === "compaction_ended") {
@@ -3503,8 +3510,14 @@ export class OarAgentHost {
     // compaction: this turn end is compaction's, below the ceiling (asked
     // once; the turn end after it may mark again).
     const yieldToCompaction = this.warmRecycle.takeYield(agent.agentId, session.id);
+    const nowMs = this.now();
     const summary = agent.summary?.current() ?? null;
-    const context = summary && summary.sessionId === session.id ? summary.context : null;
+    const matchedSummary = summary && summary.sessionId === session.id ? summary : null;
+    const context = matchedSummary?.context ?? null;
+    const parsedStartedAt = matchedSummary?.startedAt ? Date.parse(matchedSummary.startedAt) : Number.NaN;
+    const sessionStartedAtMs = Number.isFinite(parsedStartedAt) ? parsedStartedAt : (agent.openedAtMs ?? null);
+    const sessionAgeMs = sessionStartedAtMs !== null ? Math.max(0, nowMs - sessionStartedAtMs) : null;
+    const compactionCount = matchedSummary?.compactions.count ?? 0;
     // The turn-end compaction gate's facts: the last reported context and the model's window.
     const priorRecycleYielded = this.wakeRecycleFailures.hasFailed(agent.agentId, session.id);
     if (priorRecycleYielded && this.wakeRecycleFailures.noteYield(agent.agentId, session.id, "warm_recycle")) {
@@ -3517,14 +3530,22 @@ export class OarAgentHost {
       });
     }
     const decision = cleanEnd && !this.warmRecycle.declined(agent.agentId, session.id) && !priorRecycleYielded && this.warmRecycleStoppable(agent, session)
-      ? decideWarmRecycleMark(config, { contextTokens: context?.tokens ?? null, windowTokens: context?.window ?? null })
+      ? decideWarmRecycleMark(config, {
+        contextTokens: context?.tokens ?? null,
+        windowTokens: context?.window ?? null,
+        sessionAgeMs,
+        compactionCount,
+      })
       : null;
-    if (!decision?.mark || (yieldToCompaction && decision.band === "quiet")) {
+    const compactionCapReached = typeof config.maxCompactions === "number"
+      && config.maxCompactions > 0
+      && compactionCount >= config.maxCompactions;
+    if (!decision?.mark || (yieldToCompaction && decision.band === "quiet" && !compactionCapReached && decision.trigger !== "compaction_limit")) {
       // This turn end decides again: a mark an earlier one left is not kept past it.
       this.warmRecycle.cancel(agent.agentId);
       return false;
     }
-    const mark: WarmRecycleMark = { sessionId: session.id, contextTokens: decision.contextTokens, windowTokens: decision.windowTokens, band: decision.band, markedAtMs: this.now() };
+    const mark: WarmRecycleMark = { sessionId: session.id, contextTokens: decision.contextTokens, windowTokens: decision.windowTokens, band: decision.band, markedAtMs: nowMs };
     this.warmRecycle.mark(agent.agentId, mark, decision.band === "quiet" ? { quietMs: config.quietMs, onQuiet: () => this.stopForWarmRecycle(agent, session) } : null);
     const described = describeWarmRecycleMarked(this.warmRecycleTraceBase(agent), mark, config);
     this.deps.recordEvent(WARM_RECYCLE_MARKED_EVENT, described.attrs);
@@ -3624,8 +3645,28 @@ export class OarAgentHost {
     const config = resolveTurnEndCompactionConfig({ envVars: agentConfig.envVars, turnEndCompaction: features.turnEndCompaction === true });
     if (!config.enabled) return;
     const summary = agent.summary?.current() ?? null;
-    const context = summary && summary.sessionId === session.id ? summary.context : null;
+    const matchedSummary = summary && summary.sessionId === session.id ? summary : null;
+    const context = matchedSummary?.context ?? null;
     const facts: TurnEndContextFacts = { contextTokens: context?.tokens ?? null, windowTokens: context?.window ?? null };
+    const maxCompactions = resolveWakeRecycleConfig(agentConfig.envVars).maxCompactions;
+    const compactionCount = matchedSummary?.compactions.count ?? 0;
+    if (maxCompactions !== undefined && compactionCount >= maxCompactions) {
+      const key = `${session.id}:compaction_limit_reached`;
+      if (state.lastSkipKey !== key) {
+        state.lastSkipKey = key;
+        this.deps.recordEvent(TURN_END_COMPACTION_EVENT, {
+          agentId: agent.agentId,
+          launchId: agent.launchId ?? undefined,
+          runtime: agent.runtimeId,
+          host: "oar",
+          ...turnEndCompactionTraceAttrs(config, facts),
+          compaction_count: compactionCount,
+          max_compactions: maxCompactions,
+          outcome: "skipped:compaction_limit_reached",
+        });
+      }
+      return;
+    }
     const armed = state.arming.observe(session.id, facts.contextTokens, config.minContextTokens);
     const decision = decideTurnEndCompaction(config, facts, armed);
     const base = { agentId: agent.agentId, launchId: agent.launchId ?? undefined, runtime: agent.runtimeId, host: "oar", ...turnEndCompactionTraceAttrs(config, facts) };
@@ -6218,7 +6259,10 @@ export class OarAgentHost {
     this.armReconcileSweep();
     if (agent.steerHold.compacting) return;
     const config = this.agentConfig(agent);
-    const facts = sessionSummaryResumeFacts(agent.summary?.current() ?? null, session.id);
+    const rawFacts = sessionSummaryResumeFacts(agent.summary?.current() ?? null, session.id);
+    const facts = rawFacts && agent.contextGeneration
+      ? mergeSessionLifecycleFacts(rawFacts, readSessionLifecycleStats(agent.contextGeneration.transportDir, session.id))
+      : rawFacts;
     // Unknown facts (no context reported yet, a turn running) are never cold.
     if (!facts || facts.lastActivityAtMs === null) return;
     const nowMs = this.now();
