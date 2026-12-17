@@ -34,6 +34,38 @@ interface InboxCheckOpts {
 }
 
 const INBOX_UNAVAILABLE_NEXT_ACTION = "Retry raft inbox check in a moment.";
+const INBOX_UNAVAILABLE_RETRY_DELAYS_MS = [350, 900] as const;
+
+function isTransientInboxUnavailable(res: { ok: boolean; status: number; errorCode?: string | null }): boolean {
+  return !res.ok && res.status === 503 && res.errorCode === "INBOX_UNAVAILABLE";
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Retries transient 503 INBOX_UNAVAILABLE responses with short bounded backoff
+ * so brief read-source hiccups resolve inside one CLI invocation without
+ * burning an agent turn. Non-503 errors return immediately.
+ */
+export async function listInboxWithTransientRetry<T extends { ok: boolean; status: number; errorCode?: string | null }>(
+  fetchList: () => Promise<T>,
+  delaysMs: readonly number[] = INBOX_UNAVAILABLE_RETRY_DELAYS_MS,
+  sleep: (ms: number) => Promise<void> = defaultSleep,
+): Promise<T> {
+  let res = await fetchList();
+  for (const delayMs of delaysMs) {
+    if (!isTransientInboxUnavailable(res)) {
+      return res;
+    }
+    if (delayMs > 0) {
+      await sleep(delayMs);
+    }
+    res = await fetchList();
+  }
+  return res;
+}
 
 function parseView(raw: string | undefined): AgentApiInboxView {
   if (raw === undefined) return "unread";
@@ -80,12 +112,13 @@ export const inboxCheckCommand = defineCommand(
     const client = ctx.createApiClient(agentContext);
     const managed = agentContext.clientMode === "managed-runner";
 
+    const listQuery = {
+      ...(view !== "unread" ? { view } : {}),
+      ...(before !== undefined ? { before_seq: String(before) } : {}),
+      items: "true" as const,
+    };
     const [listRes, daemonRes] = await Promise.all([
-      createAgentApiSurfaceClient(client).inbox.list({
-        ...(view !== "unread" ? { view } : {}),
-        ...(before !== undefined ? { before_seq: String(before) } : {}),
-        items: "true",
-      }),
+      listInboxWithTransientRetry(() => createAgentApiSurfaceClient(client).inbox.list(listQuery)),
       managed ? createDaemonApiSurfaceClient(client).inbox.check() : Promise.resolve(null),
     ]);
 

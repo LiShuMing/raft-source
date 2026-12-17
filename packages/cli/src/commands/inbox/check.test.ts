@@ -5,7 +5,7 @@ import type { ApiResponse } from "../../client";
 import type { AgentContext } from "../../auth/env";
 import { createCommandContext } from "../../core/context";
 import type { CliIo } from "../../core/io";
-import { inboxCheckCommand } from "./check";
+import { inboxCheckCommand, listInboxWithTransientRetry } from "./check";
 import { formatInboxCheck, type InboxCheckInput } from "./_format";
 
 function memoryIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
@@ -296,6 +296,60 @@ test("inbox check maps 503 INBOX_UNAVAILABLE to a retry hint", async () => {
       return true;
     },
   );
+});
+
+test("inbox check retries transient 503 INBOX_UNAVAILABLE and stops immediately on non-503 errors", async () => {
+  const slept: number[] = [];
+  let transientCalls = 0;
+  const recovered = await listInboxWithTransientRetry(
+    async () => {
+      transientCalls++;
+      if (transientCalls < 2) {
+        return { ok: false as const, status: 503, error: "Inbox is temporarily unavailable", errorCode: "INBOX_UNAVAILABLE", data: null };
+      }
+      return { ok: true as const, status: 200, error: null, data: emptyList({ items: [dmRow], totals: { conversations: 1, dms: 1, mentions: 0 } }) };
+    },
+    [10, 20],
+    async (ms) => { slept.push(ms); },
+  );
+  assert.equal(recovered.ok, true);
+  assert.equal(transientCalls, 2);
+  assert.deepEqual(slept, [10]);
+
+  let serverErrCalls = 0;
+  const failed500 = await listInboxWithTransientRetry(
+    async () => {
+      serverErrCalls++;
+      return { ok: false as const, status: 500, error: "Internal error", errorCode: "INTERNAL", data: null };
+    },
+    [10, 20],
+    async (ms) => { slept.push(ms); },
+  );
+  assert.equal(failed500.ok, false);
+  assert.equal(serverErrCalls, 1);
+  assert.deepEqual(slept, [10]);
+
+  const { io, stdout } = memoryIo();
+  let listCalls = 0;
+  const client = {
+    request: async (_method: string, path: string): Promise<ApiResponse<unknown>> => {
+      if (path.startsWith("/internal/agent-api/inbox/conversations")) {
+        listCalls++;
+        if (listCalls === 1) {
+          return { ok: false, status: 503, error: "Inbox is temporarily unavailable", errorCode: "INBOX_UNAVAILABLE", data: null };
+        }
+        return { ok: true, status: 200, error: null, data: emptyList({ items: [dmRow], totals: { conversations: 1, dms: 1, mentions: 0 } }) };
+      }
+      if (path === "/internal/agent-api/inbox") {
+        return { ok: true, status: 200, error: null, data: { rows: [] } };
+      }
+      throw new Error(`unexpected request ${path}`);
+    },
+  };
+  const ctx = createCommandContext({ io, loadAgentContext: () => agentContext, createApiClient: () => client as any });
+  await inboxCheckCommand.handler(ctx, {});
+  assert.equal(listCalls, 2);
+  assert.match(stdout.join(""), /dm:@richard · 3 unread/);
 });
 
 test("inbox check rejects bad flags before network I/O", async () => {
