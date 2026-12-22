@@ -86,7 +86,14 @@ function parseBefore(raw: string | undefined): number | undefined {
       message: `--before must be a positive integer seq (copy it from the More: line); got ${raw}`,
     });
   }
-  return Number(value);
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed)) {
+    throw new CliError({
+      code: "INVALID_ARG",
+      message: `--before must be a positive integer seq (copy it from the More: line); got ${raw}`,
+    });
+  }
+  return parsed;
 }
 
 type DaemonSnapshot = {

@@ -352,12 +352,90 @@ test("inbox check retries transient 503 INBOX_UNAVAILABLE and stops immediately 
   assert.match(stdout.join(""), /dm:@richard · 3 unread/);
 });
 
+test("listInboxWithTransientRetry handles retry exhaustion, non-matching 503 codes, and zero/empty delays", async () => {
+  const exhaustedSleeps: number[] = [];
+  let exhaustedCalls = 0;
+  const exhausted = await listInboxWithTransientRetry(
+    async () => {
+      exhaustedCalls++;
+      return { ok: false as const, status: 503, error: `Unavailable #${exhaustedCalls}`, errorCode: "INBOX_UNAVAILABLE", data: null };
+    },
+    [15, 30],
+    async (ms) => { exhaustedSleeps.push(ms); },
+  );
+  assert.equal(exhausted.ok, false);
+  assert.equal(exhausted.error, "Unavailable #3");
+  assert.equal(exhaustedCalls, 3);
+  assert.deepEqual(exhaustedSleeps, [15, 30]);
+
+  const finalAttemptSleeps: number[] = [];
+  let finalAttemptCalls = 0;
+  const recoveredLast = await listInboxWithTransientRetry(
+    async () => {
+      finalAttemptCalls++;
+      if (finalAttemptCalls < 3) {
+        return { ok: false as const, status: 503, error: "Transient", errorCode: "INBOX_UNAVAILABLE", data: null };
+      }
+      return { ok: true as const, status: 200, error: null, data: emptyList() };
+    },
+    [5, 10],
+    async (ms) => { finalAttemptSleeps.push(ms); },
+  );
+  assert.equal(recoveredLast.ok, true);
+  assert.equal(finalAttemptCalls, 3);
+  assert.deepEqual(finalAttemptSleeps, [5, 10]);
+
+  const nonMatchingSleeps: number[] = [];
+  let nonMatchingCalls = 0;
+  const other503 = await listInboxWithTransientRetry(
+    async () => {
+      nonMatchingCalls++;
+      return { ok: false as const, status: 503, error: "Gateway overloaded", errorCode: "SERVICE_UNAVAILABLE", data: null };
+    },
+    [5, 10],
+    async (ms) => { nonMatchingSleeps.push(ms); },
+  );
+  assert.equal(other503.ok, false);
+  assert.equal(nonMatchingCalls, 1);
+  assert.deepEqual(nonMatchingSleeps, []);
+
+  const zeroSleeps: number[] = [];
+  let zeroDelayCalls = 0;
+  const zeroDelayRecovered = await listInboxWithTransientRetry(
+    async () => {
+      zeroDelayCalls++;
+      if (zeroDelayCalls === 1) {
+        return { ok: false as const, status: 503, error: "Transient", errorCode: "INBOX_UNAVAILABLE", data: null };
+      }
+      return { ok: true as const, status: 200, error: null, data: emptyList() };
+    },
+    [0, -10],
+    async (ms) => { zeroSleeps.push(ms); },
+  );
+  assert.equal(zeroDelayRecovered.ok, true);
+  assert.equal(zeroDelayCalls, 2);
+  assert.deepEqual(zeroSleeps, []);
+
+  let emptyDelayCalls = 0;
+  const noRetry = await listInboxWithTransientRetry(
+    async () => {
+      emptyDelayCalls++;
+      return { ok: false as const, status: 503, error: "Transient", errorCode: "INBOX_UNAVAILABLE", data: null };
+    },
+    [],
+    async () => { throw new Error("sleep must not be called"); },
+  );
+  assert.equal(noRetry.ok, false);
+  assert.equal(emptyDelayCalls, 1);
+});
+
 test("inbox check rejects bad flags before network I/O", async () => {
   const { io } = memoryIo();
   const routed = routedClient({});
   const ctx = createCommandContext({ io, loadAgentContext: () => agentContext, createApiClient: () => routed.client });
   await assert.rejects(async () => { await inboxCheckCommand.handler(ctx, { view: "all" }); }, /--view must be one of unread, mentions/);
   await assert.rejects(async () => { await inboxCheckCommand.handler(ctx, { before: "abc" }); }, /--before must be a positive integer/);
+  await assert.rejects(async () => { await inboxCheckCommand.handler(ctx, { before: "99999999999999999999" }); }, /--before must be a positive integer/);
   assert.deepEqual(routed.requests, []);
 });
 

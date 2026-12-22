@@ -4,7 +4,7 @@
   "runner": "vitest run",
   "testFileGlob": "src/**/*.test.ts",
   "fileCount": 182,
-  "total": 2027,
+  "total": 2028,
   "files": [
     {
       "file": "src/agentApiNoBypass.test.ts",
@@ -2051,7 +2051,7 @@
     },
     {
       "file": "src/commands/inbox/check.test.ts",
-      "count": 38,
+      "count": 39,
       "cases": [
         {
           "name": "formatter: empty inbox says so and prints no Next line"
@@ -2088,6 +2088,9 @@
         },
         {
           "name": "inbox check retries transient 503 INBOX_UNAVAILABLE and stops immediately on non-503 errors"
+        },
+        {
+          "name": "listInboxWithTransientRetry handles retry exhaustion, non-matching 503 codes, and zero/empty delays"
         },
         {
           "name": "inbox check rejects bad flags before network I/O"

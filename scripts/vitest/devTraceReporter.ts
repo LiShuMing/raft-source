@@ -1,29 +1,70 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { relative } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Reporter, SerializedError, TestCase, TestModule, TestRunEndReason, Vitest } from "vitest/node";
-import {
-  DEV_TRACE_SCHEMA_VERSION,
-  appendRows,
-  caseId,
-  collectIdentity,
-  devTraceEnabled,
-  errorFingerprint,
-  firstRepoFrame,
-  isCiEnv,
-  safeErrorText,
-  safeLabel,
-  spoolPath,
-  uuidv7,
-  type DevCaseRow,
-  type DevErrorKind,
-  type DevRunIdentity,
-  type DevRunResult,
-  type DevRunRow,
-} from "../devtrace/devTrace";
-import { addJunitReporter } from "./junitReport";
-import { TEST_IMPACT_META_KEY, impactRow, isTestImpactMeta, testImpactEnabled, type DevImpactRow } from "../devtrace/testImpact";
+import { addJunitReporter } from "./junitReport.ts";
+
+type DevErrorKind = "timeout" | "worker_exit" | "assertion" | "exception";
+type DevRunResult = "pass" | "fail" | "error" | "interrupted";
+type DevRunIdentity = {
+  commit_sha: string | null;
+  dirty: boolean;
+  where: string;
+  actor: string;
+  [key: string]: unknown;
+};
+type DevRunRow = Record<string, unknown>;
+type DevCaseRow = Record<string, unknown>;
+type DevImpactRow = Record<string, unknown>;
+
+interface DevTraceModule {
+  DEV_TRACE_SCHEMA_VERSION: number;
+  appendRows: (rows: Array<DevRunRow | DevCaseRow | DevImpactRow>, path: string) => number;
+  caseId: (packageName: string, file: string, fullName: string) => string;
+  collectIdentity: (worktree: string, env: NodeJS.ProcessEnv) => Promise<DevRunIdentity | undefined>;
+  devTraceEnabled: (env: NodeJS.ProcessEnv) => boolean;
+  errorFingerprint: (message: string, frame: string | null) => string;
+  firstRepoFrame: (stack: string | undefined, worktree: string) => string | null;
+  isCiEnv: (env: NodeJS.ProcessEnv) => boolean;
+  safeErrorText: (message: string) => string;
+  safeLabel: (value: string, maxLength: number) => string;
+  spoolPath: (env: NodeJS.ProcessEnv) => string;
+  uuidv7: (timestampMs: number) => string;
+}
+
+interface TestImpactModule {
+  TEST_IMPACT_META_KEY: string;
+  impactRow: (input: {
+    runId: string;
+    startedAt: string;
+    packageName: string;
+    file: string;
+    meta: unknown;
+    identity: DevRunIdentity;
+  }) => DevImpactRow;
+  isTestImpactMeta: (value: unknown) => boolean;
+  testImpactEnabled: (env: NodeJS.ProcessEnv) => boolean;
+}
+
+async function loadOptionalModule<T>(relativeTsPath: string): Promise<T | null> {
+  const absolutePath = fileURLToPath(new URL(relativeTsPath, import.meta.url));
+  if (!existsSync(absolutePath)) return null;
+  const moduleUrl = pathToFileURL(absolutePath).href;
+  try {
+    return (await import(moduleUrl)) as T;
+  } catch {
+    return null;
+  }
+}
+
+const devTraceMod = await loadOptionalModule<DevTraceModule>("../devtrace/devTrace.ts");
+const testImpactMod = await loadOptionalModule<TestImpactModule>("../devtrace/testImpact.ts");
+
+function fallbackSafeLabel(value: string, maxLength: number): string {
+  const cleaned = value.replace(/[\x00-\x1f\x7f]+/g, " ").trim();
+  return cleaned.length <= maxLength ? cleaned : cleaned.slice(0, maxLength);
+}
 
 // Records every Vitest run (local and CI) into the development-process trace:
 // one dev.runs row and one dev.cases row per test case, appended to the local
@@ -83,21 +124,23 @@ export class DevTraceReporter implements Reporter {
   }
 
   onTestRunStart() {
+    if (!devTraceMod) return;
     this.startedAt = Date.now();
-    this.runId = uuidv7(this.startedAt);
+    this.runId = devTraceMod.uuidv7(this.startedAt);
     // Async git calls run alongside the tests; awaited only at run end.
-    this.identity = collectIdentity(this.options.worktree, this.env).catch(() => undefined);
+    this.identity = devTraceMod.collectIdentity(this.options.worktree, this.env).catch(() => undefined);
   }
 
   async onTestRunEnd(testModules: readonly TestModule[], unhandledErrors: readonly SerializedError[], reason: TestRunEndReason) {
+    if (!devTraceMod) return;
     try {
       const identity = await this.identity;
       if (!identity) return;
       const rows: Array<DevRunRow | DevCaseRow | DevImpactRow> = [];
       if (this.options.trace ?? true) rows.push(...this.buildRows(testModules, unhandledErrors, reason, Date.now(), identity));
-      if (this.options.impact) rows.push(...this.buildImpactRows(testModules, identity));
-      const path = this.options.spool ?? spoolPath(this.env);
-      if (appendRows(rows, path) > 0 && (this.options.trace ?? true) && (this.options.upload ?? !isCiEnv(this.env))) startUploader(path, this.env);
+      if (this.options.impact && testImpactMod) rows.push(...this.buildImpactRows(testModules, identity));
+      const path = this.options.spool ?? devTraceMod.spoolPath(this.env);
+      if (devTraceMod.appendRows(rows, path) > 0 && (this.options.trace ?? true) && (this.options.upload ?? !devTraceMod.isCiEnv(this.env))) startUploader(path, this.env);
     } catch {
       // Telemetry must never affect the run.
     }
@@ -110,6 +153,7 @@ export class DevTraceReporter implements Reporter {
     endedAt: number,
     identity: DevRunIdentity,
   ): Array<DevRunRow | DevCaseRow> {
+    if (!devTraceMod) return [];
     const startedAtIso = new Date(this.startedAt).toISOString();
     const cases: DevCaseRow[] = [];
     for (const module of testModules) {
@@ -119,7 +163,7 @@ export class DevTraceReporter implements Reporter {
     const failed = cases.filter((row) => row.state === "failed").length;
     const run: DevRunRow = {
       table: "runs",
-      schema_v: DEV_TRACE_SCHEMA_VERSION,
+      schema_v: devTraceMod.DEV_TRACE_SCHEMA_VERSION,
       run_id: this.runId,
       kind: "test",
       tool: "vitest",
@@ -140,14 +184,15 @@ export class DevTraceReporter implements Reporter {
   }
 
   buildImpactRows(testModules: readonly TestModule[], identity: DevRunIdentity): DevImpactRow[] {
+    if (!testImpactMod) return [];
     const startedAt = new Date(this.startedAt).toISOString();
     const rows: DevImpactRow[] = [];
     for (const module of testModules) {
       try {
-        const meta = (module.meta() as Record<string, unknown>)[TEST_IMPACT_META_KEY];
-        if (!isTestImpactMeta(meta)) continue;
+        const meta = (module.meta() as Record<string, unknown>)[testImpactMod.TEST_IMPACT_META_KEY];
+        if (!testImpactMod.isTestImpactMeta(meta)) continue;
         const file = relative(this.options.worktree, module.moduleId);
-        rows.push(impactRow({ runId: this.runId, startedAt, packageName: this.options.packageName, file, meta, identity }));
+        rows.push(testImpactMod.impactRow({ runId: this.runId, startedAt, packageName: this.options.packageName, file, meta, identity }));
       } catch {
         // Skip this file's row.
       }
@@ -156,6 +201,7 @@ export class DevTraceReporter implements Reporter {
   }
 
   private caseRow(test: TestCase, file: string, startedAt: string, identity: DevRunIdentity): DevCaseRow {
+    const mod = devTraceMod!;
     const result = test.result();
     const diagnostic = test.diagnostic();
     const state = result.state === "pending" ? "skipped" : result.state === "skipped" && test.options.mode === "todo" ? "todo" : result.state;
@@ -164,21 +210,21 @@ export class DevTraceReporter implements Reporter {
     const message = error ? `${error.name ? `${error.name}: ` : ""}${error.message ?? ""}` : "";
     return {
       table: "cases",
-      schema_v: DEV_TRACE_SCHEMA_VERSION,
+      schema_v: mod.DEV_TRACE_SCHEMA_VERSION,
       run_id: this.runId,
       started_at: startedAt,
-      case_id: caseId(this.options.packageName, file, test.fullName),
+      case_id: mod.caseId(this.options.packageName, file, test.fullName),
       package: this.options.packageName,
       file,
-      suite: safeLabel(suite, 300),
-      name: safeLabel(test.name, 300),
+      suite: mod.safeLabel(suite, 300),
+      name: mod.safeLabel(test.name, 300),
       state,
       duration_ms: diagnostic ? Math.round(diagnostic.duration) : null,
       retry_count: diagnostic?.retryCount ?? 0,
       flaky: diagnostic?.flaky ?? false,
       error_kind: error ? errorKindOf(error) : null,
-      error_fp: error ? errorFingerprint(message, firstRepoFrame(error.stack, this.options.worktree)) : null,
-      error_text: error ? safeErrorText(message) : null,
+      error_fp: error ? mod.errorFingerprint(message, mod.firstRepoFrame(error.stack, this.options.worktree)) : null,
+      error_text: error ? mod.safeErrorText(message) : null,
       commit_sha: identity.commit_sha,
       dirty: identity.dirty,
       where: identity.where,
@@ -192,7 +238,7 @@ export function relativeArgv(argv: readonly string[], worktree: string): string 
   const joined = argv
     .map((arg) => (arg.startsWith(worktree) ? relative(worktree, arg) || "." : arg))
     .join(" ");
-  return safeLabel(joined, 1024);
+  return (devTraceMod?.safeLabel ?? fallbackSafeLabel)(joined, 1024);
 }
 
 const uploaderScript = fileURLToPath(new URL("../devtrace/upload.ts", import.meta.url));
@@ -227,8 +273,9 @@ export function devTracePlugin(packageName: string, worktree = DEV_TRACE_WORKTRE
     name: "raft-dev-trace",
     configureVitest({ vitest }: { vitest: { config: { reporters: unknown[]; watch?: boolean } } }) {
       addJunitReporter(vitest.config, packageName, LOAD_ENV);
-      const trace = devTraceEnabled(LOAD_ENV);
-      const impact = testImpactEnabled(LOAD_ENV) && !LOAD_ENV.VITEST_WORKER_ID && !LOAD_ENV.VITEST_POOL_ID;
+      if (!devTraceMod) return;
+      const trace = devTraceMod.devTraceEnabled(LOAD_ENV);
+      const impact = Boolean(testImpactMod?.testImpactEnabled(LOAD_ENV)) && !LOAD_ENV.VITEST_WORKER_ID && !LOAD_ENV.VITEST_POOL_ID;
       if ((!trace && !impact) || vitest.config.watch) return;
       if (vitest.config.reporters.some((entry) => entry instanceof DevTraceReporter)) return;
       vitest.config.reporters.push(new DevTraceReporter({ packageName, worktree, trace, impact }));
